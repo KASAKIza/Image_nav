@@ -1,2 +1,8 @@
 assets/scan/test2_yup.ply filter=lfs diff=lfs merge=lfs -text
 assets/test2_corridor/gaussian_atlas.npz filter=lfs diff=lfs merge=lfs -text
+
+# Bash entry points must be usable from WSL and Linux.
+*.sh text eol=lf
+
+# The Go2 provenance manifest verifies raw file bytes.
+assets/go2_sim/** -text
