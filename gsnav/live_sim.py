@@ -27,8 +27,9 @@ INDOOR_START = (-2.03043, 0.36527, 0.07290)
 class Session:
     """The viewer drives this same loop used by the headless variant."""
 
-    def __init__(self, config, case, *, seed=None, start=None, preset_goal=False):
+    def __init__(self, config, case, *, seed=None, start=None, preset_goal=False, diagnostics=None):
         self.config = deepcopy(config)
+        self.diagnostics = diagnostics
         seed = config["gsnav"]["sampling"]["validation_seed"] if seed is None else seed
         self.seed = seed + case
         self.scene = Scene(self.config)
@@ -42,6 +43,8 @@ class Session:
         # Real visual queries were usually separated by about 1.13 seconds.
         visual_period = 1.13 / config["rates"]["visual_hz"]
         self.visual_interval = round(visual_period/self.control_period)
+        if diagnostics is not None:
+            diagnostics.attach(self, task, seed, case)
         self.epoch = 0
         self.goal_rgb = None
         self.goal_K = None
@@ -104,6 +107,8 @@ class Session:
                                odometry, f"go2-sim:{self.epoch}", {})
         self.navigator.observe_odometry(self.frame)
         self.navigator.observe_rgbd(self.frame)
+        if self.diagnostics is not None:
+            self.diagnostics.capture()
 
     def begin(self):
         if self.status == "paused":
@@ -120,7 +125,9 @@ class Session:
         self.capture()
         try:
             estimate = self.navigator.database.localize_frame(self.frame)
-        except ValueError:
+        except ValueError as error:
+            if self.diagnostics is not None:
+                self.diagnostics.no_match(error)
             self.visual_counts["no_match"] += 1
             self.visual_issue = "图像未匹配"
             raise
@@ -128,9 +135,14 @@ class Session:
         if not accepted or self.navigator.follower is None:
             raise ValueError("initial camera association did not establish a navigable route")
         self.status, self.reason = "running", None
+        if self.diagnostics is not None:
+            self.diagnostics.plan()
 
     def apply_visual(self, frame, estimate):
+        details = None if self.diagnostics is None else self.diagnostics.visual_input(frame, estimate)
         _, accepted = self.navigator.apply_image_pose(frame, estimate)
+        if self.diagnostics is not None:
+            self.diagnostics.visual_output(details, accepted)
         self.visual_counts["accepted" if accepted else "rejected"] += 1
         self.visual_issue = None if accepted else "位姿校正被拒绝"
         return accepted
@@ -169,7 +181,11 @@ class Session:
                     estimate = self.navigator.database.localize_frame(self.frame, prior=prior)
                     delay = math.ceil(self.config["simulation"]["visual_delay_s"] / self.control_period)
                     self.pending = (self.step_index+delay, self.frame, estimate)
-                except ValueError:
+                    if self.diagnostics is not None:
+                        self.diagnostics.query(prior)
+                except ValueError as error:
+                    if self.diagnostics is not None:
+                        self.diagnostics.no_match(error, prior=prior)
                     self.visual_counts["no_match"] += 1
                     self.visual_issue = "图像未匹配"
             if self.pending is not None and self.step_index >= self.pending[0]:
@@ -177,7 +193,7 @@ class Session:
                 self.apply_visual(frame, estimate)
                 self.pending = None
             try:
-                reference = self.navigator.reference()
+                reference = self.navigator.reference(applied_command=self.command)
             except ValueError as error:
                 self.finish("failed", str(error))
                 return
@@ -189,6 +205,7 @@ class Session:
                 now = self.step_index*self.control_period
                 self.command = self.controller.preview(reference, now)
                 self.controller.commit(self.command, now)
+        applied_command = self.command.copy() if self.diagnostics is not None else None
         self.plant.step(self.command, self.control_period)
         self.step_index += 1
         self.trace.append(self.plant.xyyaw.tolist())
@@ -198,19 +215,43 @@ class Session:
             self.braking_ticks -= 1
             if self.braking_ticks <= 0:
                 self.finish("reached")
+        if self.diagnostics is not None:
+            self.diagnostics.tick(applied_command)
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--case", type=int, default=0, help="preset task index")
     parser.add_argument("--seed", type=int, help="task sampling seed")
-    parser.add_argument("--goal", type=Path, help="goal photo, optionally with a .camera.json sidecar")
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--start", action="store_true", help="start the selected goal after loading")
+    parser.add_argument("--forward-when-aligned", action="store_true",
+                        help="prefer checked forward actions when aligned with the route")
+    parser.add_argument("--robust-localization", action="store_true",
+                        help="increase EKF position process noise with odometry distance")
+    parser.add_argument("--diagnostics", type=Path, help="write a new JSONL trace")
+    parser.add_argument("--max-seconds", type=float, help="headless simulated time limit")
+    parser.add_argument("--initial-pose", nargs=3, type=float, metavar=("X", "Y", "YAW"))
+    targets = parser.add_mutually_exclusive_group()
+    targets.add_argument("--goal-xy", nargs=2, type=float, metavar=("X", "Y"),
+                         help="synthesize the goal photo as with a GUI map click")
+    targets.add_argument("--goal", type=Path, help="goal photo, optionally with a .camera.json sidecar")
     args = parser.parse_args(argv)
     if args.case < 0:
         parser.error("case must be nonnegative")
+    if args.max_seconds is not None and (not args.headless or not math.isfinite(args.max_seconds)
+                                         or args.max_seconds <= 0):
+        parser.error("--max-seconds requires headless mode and a finite positive value")
+    if args.diagnostics is not None and not args.headless:
+        parser.error("--diagnostics requires headless mode")
+    if any(values is not None and not np.isfinite(values).all()
+           for values in (args.initial_pose, args.goal_xy)):
+        parser.error("pose and goal coordinates must be finite")
     config = load_config(args.config)
+    if args.forward_when_aligned:
+        config["gsnav"]["forward_when_aligned"] = True
+    if args.robust_localization:
+        config["gsnav"]["localization"]["position_process_sigma_per_sqrt_m"] = .15
     if config["local_policy"]["backend"] != "temporal":
         parser.error("a temporal image-navigation checkpoint is required")
     if not args.headless:
@@ -221,18 +262,41 @@ def main(argv=None):
     # and the desktop graphics loop.
     cv2.setNumThreads(1)
     print("正在加载 Unitree Go2、3DGS 场景和导航权重…", flush=True)
-    preset_goal = args.goal is None and (args.headless or args.start)
-    start = None
-    if not args.headless and not args.start and args.case == 0 and args.config.resolve() == DEFAULT_CONFIG:
+    preset_goal = args.goal is None and args.goal_xy is None and (args.headless or args.start)
+    start = args.initial_pose
+    if start is None and not args.headless and not args.start and args.case == 0 and args.config.resolve() == DEFAULT_CONFIG:
         start = INDOOR_START
-    session = Session(config, args.case, seed=args.seed, start=start, preset_goal=preset_goal)
+    if args.diagnostics is None:
+        return run(args, config, start, preset_goal)
+    from .diagnostics import Trace
+    with args.diagnostics.open("x", encoding="utf-8", buffering=1) as stream:
+        trace = Trace(stream)
+        trace.write("invocation", config=config, goal_file=args.goal, goal_xy=args.goal_xy,
+                    max_seconds=args.max_seconds, case=args.case, seed=args.seed, initial_pose=start)
+        try:
+            return run(args, config, start, preset_goal, trace)
+        except Exception as error:
+            trace.write("error", error_type=type(error).__name__, reason=str(error))
+            raise
+
+
+def run(args, config, start, preset_goal, diagnostics=None):
+    session = Session(config, args.case, seed=args.seed, start=start, preset_goal=preset_goal,
+                      diagnostics=diagnostics)
+    if args.goal_xy is not None:
+        session.select_point(args.goal_xy)
     if args.goal:
         rgb, K = load_goal(args.goal, fallback_fov=config["camera"]["horizontal_fov_deg"])
         session.select_goal(rgb, K)
+    if diagnostics is not None:
+        diagnostics.goal()
     if args.headless:
         try:
             session.begin()
             while session.status in ("running", "braking"):
+                if args.max_seconds is not None and session.step_index * session.control_period >= args.max_seconds:
+                    session.finish("failed", "time_limit")
+                    break
                 session.tick()
         except ValueError as error:
             session.finish("failed",str(error))
@@ -241,10 +305,13 @@ def main(argv=None):
         reason = session.reason
         if status == "reached" and actual > session.navigator.stopping_radius:
             status, reason = "failed", "estimated_arrival_outside_goal"
-        print(json.dumps(dict(status=status, reason=reason, controller_status=session.status,
+        summary = dict(status=status, reason=reason, controller_status=session.status,
             elapsed_s=session.step_index*session.control_period,
             estimated_remaining_m=estimated, actual_remaining_m=actual, visual=session.visual_counts,
-            contact=session.plant.contact, fallen=session.plant.fallen), ensure_ascii=False), flush=True)
+            contact=session.plant.contact, fallen=session.plant.fallen)
+        if diagnostics is not None:
+            diagnostics.write("result", **summary)
+        print(json.dumps(summary, ensure_ascii=False), flush=True)
         return 0 if status == "reached" else 1
     from .live_view import run
     run(session, autostart=args.start)

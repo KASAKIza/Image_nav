@@ -3,8 +3,9 @@ from dataclasses import replace
 from types import SimpleNamespace
 import numpy as np
 from scipy.ndimage import label
+from ..geometry import wrap
 from ..navigator import ImageGoalNavigator
-from .guide import VisualGuide
+from .guide import VisualGuide, along
 from .model import TemporalPolicy
 from .selection import choose
 
@@ -12,11 +13,13 @@ from .selection import choose
 class TemporalNavigator(ImageGoalNavigator):
     def __init__(self, config, scene_root, renderer):
         from ..configuration import rig, intrinsics
-        super().__init__(scene_root, rig(config), config['robot'], {'backend': 'static'})
+        localization = config['gsnav'].get('localization', {})
+        super().__init__(scene_root, rig(config), config['robot'], {'backend': 'static'},
+            position_process_sigma_per_sqrt_m=localization.get('position_process_sigma_per_sqrt_m', .03))
         self.config = config; self.renderer = renderer; self.K = intrinsics(config)
-        if config['gsnav'].get('localization',{}).get('gaussian_atlas',False):
+        if localization.get('gaussian_atlas',False):
             from .atlas import GaussianAtlas,HybridDatabase
-            options=config['gsnav']['localization']
+            options=localization
             self.database=HybridDatabase(self.database,GaussianAtlas(scene_root,renderer,rig(config),config),
                 refine_sparse=options.get('refine_sparse',False),refine_tracking=options.get('refine_tracking',False),
                 tracking_candidates=options.get('tracking_candidates'),
@@ -35,6 +38,12 @@ class TemporalNavigator(ImageGoalNavigator):
         self.turn_continuity=config['gsnav'].get('turn_continuity_log_weight',0.)
         self.stopping_radius=config['local_policy'].get('stopping_radius_m',self.robot['goal_radius_m'])
         self.last_key = None; self.last_command = np.zeros(2)
+        self.forward_shield = None
+        if config['gsnav'].get('forward_when_aligned', False):
+            from .safety import ActionShield
+            self.forward_shield = ActionShield(self.map, self.robot, config['gsnav']['safety'])
+        self.aligning_to_path = True
+        self.preferred_forward = False
 
     def plan(self):
         if self.goal is None or self.tracker.x is None: raise ValueError('image goal / visual reference required')
@@ -51,6 +60,8 @@ class TemporalNavigator(ImageGoalNavigator):
         self.route = self.guide.planner.path(self.tracker.x[:2], self.goal.navigation_position_xy)
         self.guide.reset(); self.policy.reset(); self.last_key = None
         self.last_command = np.zeros(2)
+        self.aligning_to_path = True
+        self.preferred_forward = False
         self.follower = SimpleNamespace(completed=False)
         return self.route
 
@@ -60,7 +71,7 @@ class TemporalNavigator(ImageGoalNavigator):
         self.actor_rgb,self.actor_depth=canonical_rgbd(frame.rgb,frame.depth_m,frame.valid,frame.K,self.K,
             (self.config['camera']['width'],self.config['camera']['height']))
 
-    def reference(self):
+    def reference(self, *, applied_command=None):
         if self.frame is None or self.follower is None or self.tracker.x is None: return np.zeros(2)
         stopping_radius=getattr(self,'stopping_radius',self.robot['goal_radius_m'])
         if np.linalg.norm(self.tracker.x[:2]-self.goal.navigation_position_xy) <= stopping_radius:
@@ -88,11 +99,38 @@ class TemporalNavigator(ImageGoalNavigator):
             probabilities=rank_actions(self.tracker.x,self.guide.target,
                 result['candidate_velocities'],probabilities,**prior)
             quantile=None
-        if prior is not None or continuity:
+        forward_shield = getattr(self, "forward_shield", None)
+        if prior is not None or continuity or forward_shield is not None:
             # Penalize a sign flip when visual and route scores are close.
             velocities = result['candidate_velocities']
             if continuity and abs(previous_turn)>=.15:
                 reverses = velocities[:,1]*previous_turn < -.15*abs(previous_turn)
                 probabilities = probabilities*np.exp(-continuity*reverses)
+            if forward_shield is not None:
+                preferred = self.aligned_forward_actions(velocities, applied_command)
+                preferred &= probabilities > 0.
+                self.preferred_forward = bool(preferred.any())
+                if self.preferred_forward:
+                    probabilities = np.where(preferred, probabilities, 0.)
             self.last_command = velocities[choose(probabilities,quantile)]
         return self.last_command.copy()
+
+    def aligned_forward_actions(self, velocities, applied_command):
+        """Prefer a safe forward action once facing a short section of the route."""
+        estimate = self.tracker.x
+        route = self.guide.route
+        nearest = np.argmin(np.linalg.norm(route - estimate[:2], axis=1))
+        direction = along(route[nearest:], .45) - estimate[:2]
+        heading_error = abs(wrap(np.arctan2(direction[1], direction[0]) - estimate[2]))
+        # Use separate thresholds so small heading changes do not restart alignment.
+        threshold = np.deg2rad(15 if self.aligning_to_path else 35)
+        self.aligning_to_path = heading_error > threshold
+        preferred = np.zeros(len(velocities), dtype=bool)
+        if self.aligning_to_path:
+            return preferred
+        forward = (velocities[:, 0] > 0.) & (abs(velocities[:, 1]) <= .5)
+        # The applied command approximates current velocity without simulator truth.
+        preferred[forward] = self.forward_shield.feasible(
+            estimate, velocities[forward], measured_velocity=applied_command,
+            applied_command=applied_command)
+        return preferred

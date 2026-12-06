@@ -18,8 +18,11 @@ class ImageGoal:
 
 class PoseTracker:
     """SE(2) EKF: onboard odometry predicts, verified image poses correct."""
-    def __init__(self,T_base_camera):
+    INNOVATION_LIMIT = 11.345
+
+    def __init__(self,T_base_camera,*,position_process_sigma_per_sqrt_m=.03):
         self.T_base_camera=np.asarray(T_base_camera)
+        self.position_process_sigma_per_sqrt_m = position_process_sigma_per_sqrt_m
         self.x=self.P=self.last_odometry=None
         self.epoch=None
 
@@ -37,7 +40,8 @@ class PoseTracker:
         self.x[2]=float(wrap(yaw+math.atan2(delta[1,0],delta[0,0])))
         F=np.eye(3);F[0,2]=-s*dx-c*dy;F[1,2]=c*dx-s*dy
         distance=math.hypot(dx,dy);angle=abs(math.atan2(delta[1,0],delta[0,0]))
-        Q=np.diag([.03**2*distance+.001**2]*2+[.04**2*angle+.001**2])
+        position_variance = self.position_process_sigma_per_sqrt_m**2 * distance + .001**2
+        Q=np.diag([position_variance]*2+[.04**2*angle+.001**2])
         self.P=F@self.P@F.T+Q;self.last_odometry=odom.copy()
         return self.x.copy()
 
@@ -61,14 +65,18 @@ class PoseTracker:
         R=self.measurement_covariance(estimate)
         if self.x is None:
             self.x=measurement;self.P=R.copy();return True
-        error=measurement-self.x;error[2]=float(wrap(error[2]))
-        S=self.P+R
+        error,S=self.innovation(measurement,R)
         # Standard 99% chi-square innovation test (3 degrees of freedom).
-        if error@np.linalg.solve(S,error)>11.345:return False
+        if error@np.linalg.solve(S,error)>self.INNOVATION_LIMIT:return False
         gain=np.linalg.solve(S.T,self.P.T).T
         self.x+=gain@error;self.x[2]=float(wrap(self.x[2]))
         I=np.eye(3)-gain;self.P=I@self.P@I.T+gain@R@gain.T
         return True
+
+    def innovation(self, measurement, covariance):
+        error = measurement - self.x
+        error[2] = float(wrap(error[2]))
+        return error, self.P + covariance
 
     def matrix(self,z=.31):
         if self.x is None:raise ValueError('robot has not visually localized in the Gaussian map')
@@ -76,10 +84,11 @@ class PoseTracker:
 
 
 class ImageGoalNavigator:
-    def __init__(self,prepared,T_base_camera,robot,decision=None):
+    def __init__(self,prepared,T_base_camera,robot,decision=None,*,position_process_sigma_per_sqrt_m=.03):
         self.database=VisualDatabase(str(prepared)+'/views')
         self.map=NavigationMap.load(str(prepared)+'/navigation.npz')
-        self.tracker=PoseTracker(T_base_camera)
+        self.tracker=PoseTracker(T_base_camera,
+            position_process_sigma_per_sqrt_m=position_process_sigma_per_sqrt_m)
         self.robot=robot
         self.decision=decision or {'backend':'static'}
         self.goal=self.follower=self.route=None
