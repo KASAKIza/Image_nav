@@ -1,3 +1,4 @@
+import io
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ from PIL import Image
 from go2_gs_image_nav.map import GaussianMap,MapFrame
 from go2_gs_image_nav.geometry import pose,inverse,transform,xyzrpy
 from go2_gs_image_nav.navigator import PoseTracker
+from go2_gs_image_nav.gsnav.diagnostics import Trace
 from go2_gs_image_nav.control import RouteFollower,make_controller
 from go2_gs_image_nav.goal import load_goal
 
@@ -54,6 +56,66 @@ class Contracts(unittest.TestCase):
         tracker.predict(pose(.6,0,0),'epoch')
         self.assertTrue(tracker.correct(SimpleNamespace(T_navigation_camera=pose(.5,0,0)),pose(.6,0,0),'epoch'))
         self.assertTrue(.5<tracker.x[0]<.6)
+
+    def test_reanchor_is_opt_in_and_reports_its_own_reason(self):
+        odometry = pose(0, 0, 0)
+        initial = SimpleNamespace(T_navigation_camera=odometry)
+        measurement = SimpleNamespace(T_navigation_camera=pose(.4, 0, 0), inliers=25)
+        for enabled, outcomes in ((False, [False, False, False]), (True, [False, False, True])):
+            with self.subTest(enabled=enabled):
+                tracker = PoseTracker(np.eye(4), reanchor=enabled)
+                self.assertTrue(tracker.correct(initial, odometry, 'epoch'))
+                self.assertEqual(tracker.correction_reason, 'initialized')
+                self.assertEqual([tracker.correct(measurement, odometry, 'epoch') for _ in range(3)],
+                                 outcomes)
+                np.testing.assert_allclose(tracker.last_odometry, odometry)
+                np.testing.assert_allclose(tracker.x, [.4 if enabled else 0, 0, 0])
+                if enabled:
+                    np.testing.assert_allclose(tracker.P, tracker.measurement_covariance(measurement))
+                    trace_stream = io.StringIO()
+                    trace = Trace(trace_stream)
+                    trace.tracker = tracker
+                    trace.visual_output({'stale': False}, True)
+                    event = json.loads(trace_stream.getvalue())
+                    self.assertEqual(event['decision'], 'accepted')
+                    self.assertEqual(event['reason'], 'reanchored')
+                else:
+                    self.assertEqual(tracker.correction_reason, 'innovation_gate')
+
+    def test_reanchor_streak_breaks_on_bad_or_inconsistent_measurements(self):
+        odometry = pose(0, 0, 0)
+        for bad in (SimpleNamespace(T_navigation_camera=pose(.4, 0, 0), inliers=24),
+                    SimpleNamespace(T_navigation_camera=pose(2, 0, 0), inliers=100),
+                    SimpleNamespace(T_navigation_camera=pose(.4, 0, np.pi/2), inliers=100),
+                    SimpleNamespace(T_navigation_camera=pose(-.4, 0, 0), inliers=100)):
+            with self.subTest(bad=bad):
+                tracker = PoseTracker(np.eye(4), reanchor=True)
+                tracker.correct(SimpleNamespace(T_navigation_camera=odometry), odometry, 'epoch')
+                good = SimpleNamespace(T_navigation_camera=pose(.4, 0, 0), inliers=40)
+                for estimate in (good, good, bad, good, good):
+                    self.assertFalse(tracker.correct(estimate, odometry, 'epoch'))
+                np.testing.assert_allclose(tracker.x, [0, 0, 0])
+                self.assertTrue(tracker.correct(good, odometry, 'epoch'))
+
+    def test_reanchor_streak_does_not_survive_a_missing_frame_or_normal_update(self):
+        odometry = pose(0, 0, 0)
+        good = SimpleNamespace(T_navigation_camera=pose(.4, 0, 0), inliers=40)
+        initial = SimpleNamespace(T_navigation_camera=odometry)
+        for interruption in ('missing', 'accepted', 'stale'):
+            with self.subTest(interruption=interruption):
+                tracker = PoseTracker(np.eye(4), reanchor=True)
+                tracker.correct(initial, odometry, 'epoch')
+                for _ in range(2):
+                    self.assertFalse(tracker.correct(good, odometry, 'epoch'))
+                if interruption == 'missing':
+                    tracker.clear_reanchor_candidate()
+                elif interruption == 'accepted':
+                    self.assertTrue(tracker.correct(initial, odometry, 'epoch'))
+                    self.assertEqual(tracker.correction_reason, 'within_gate')
+                else:
+                    self.assertFalse(tracker.correct(good, odometry, 'stale'))
+                    self.assertEqual(tracker.correction_reason, 'epoch_mismatch')
+                self.assertFalse(tracker.correct(good, odometry, 'epoch'))
 
     def test_shortest_signed_heading_and_position_only_arrival(self):
         route=np.array([[0.,0.],[-2.,-.08]])

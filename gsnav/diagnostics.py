@@ -107,13 +107,9 @@ class Trace:
                     nis=score, nis_limit=tracker.INNOVATION_LIMIT, stale=stale)
 
     def visual_output(self, details, accepted):
-        stale = details.pop("stale")
-        if accepted:
-            reason = "initialized" if details["estimated_before"] is None else "within_gate"
-        else:
-            reason = "epoch_mismatch" if stale else "innovation_gate"
+        details.pop("stale")
         self.write("visual", **details, decision="accepted" if accepted else "rejected",
-                   reason=reason, estimated_after=self.tracker.x)
+                   reason=self.tracker.correction_reason, estimated_after=self.tracker.x)
 
     def refresh(self, route, triggers):
         nav = self.session.navigator

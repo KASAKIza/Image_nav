@@ -128,6 +128,7 @@ class Session:
         except ValueError as error:
             if self.diagnostics is not None:
                 self.diagnostics.no_match(error)
+            self.navigator.tracker.clear_reanchor_candidate()
             self.visual_counts["no_match"] += 1
             self.visual_issue = "图像未匹配"
             raise
@@ -186,6 +187,7 @@ class Session:
                 except ValueError as error:
                     if self.diagnostics is not None:
                         self.diagnostics.no_match(error, prior=prior)
+                    self.navigator.tracker.clear_reanchor_candidate()
                     self.visual_counts["no_match"] += 1
                     self.visual_issue = "图像未匹配"
             if self.pending is not None and self.step_index >= self.pending[0]:
@@ -229,6 +231,8 @@ def main(argv=None):
                         help="prefer checked forward actions when aligned with the route")
     parser.add_argument("--robust-localization", action="store_true",
                         help="increase EKF position process noise with odometry distance")
+    parser.add_argument("--reanchor", action="store_true",
+                        help="allow a bounded EKF reanchor after consistent visual rejections")
     parser.add_argument("--diagnostics", type=Path, help="write a new JSONL trace")
     parser.add_argument("--max-seconds", type=float, help="headless simulated time limit")
     parser.add_argument("--initial-pose", nargs=3, type=float, metavar=("X", "Y", "YAW"))
@@ -252,6 +256,8 @@ def main(argv=None):
         config["gsnav"]["forward_when_aligned"] = True
     if args.robust_localization:
         config["gsnav"]["localization"]["position_process_sigma_per_sqrt_m"] = .15
+    if args.reanchor:
+        config["gsnav"]["localization"]["reanchor"] = True
     if config["local_policy"]["backend"] != "temporal":
         parser.error("a temporal image-navigation checkpoint is required")
     if not args.headless:

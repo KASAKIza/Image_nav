@@ -141,6 +141,23 @@ bash scripts/run_go2_sim.sh --start --seed 9101 \
 
 西侧的两版轨迹对比位于 `runs/aligned/west-comparison.png`，详细数据在 `runs/aligned/`。
 
+## 可选的连续拒绝重锚定
+
+`--reanchor` 默认关闭，独立于 `--robust-localization`。试验时保持同一起点、目标、任务种子和滤波参数，只切换 `--reanchor`。
+
+重锚定要求连续三次创新门限拒绝。每次至少 25 个内点，位置和偏航创新分别在 1 m 和 45° 内；后续创新相对第一次候选的变化需在 0.25 m 和 15° 内。未匹配、低内点、超限测量、里程计 epoch 不符或普通接受会清除候选。满足条件时用当前时刻的视觉测量位姿与测量协方差更新 EKF，保持里程计状态。JSONL 中该视觉事件记录为 `decision=accepted`、`reason=reanchored`。
+
+这些阈值用于走廊仿真的探索性验证。重复的高置信度误匹配仍可能触发重锚定。
+
+```bash
+mkdir -p runs/reanchor
+west=(--headless --case 0 --seed 9101 --initial-pose -2.03043 0.36527 0.07290 --goal-xy -10 -3 --max-seconds 90)
+bash scripts/run_go2_sim.sh "${west[@]}" --diagnostics runs/reanchor/west-off.jsonl
+bash scripts/run_go2_sim.sh "${west[@]}" --reanchor --diagnostics runs/reanchor/west-on.jsonl
+```
+
+本地 Docker 复测中，关闭和启用重锚定的西侧用例均在 90 s 超时，并发生过接触。启用后记录一次重锚定，接受／未匹配／拒绝由 16／52／12 变为 28／45／7，真实剩余距离从 2.689 m 降到 0.158 m；结束时估计仍相距 0.455 m。实际距离改善，控制器仍报告超时。
+
 ## 新增长距离目标图
 
 | 用例 ID | 目标图 | 默认起点规划距离 | 测试目的 |
