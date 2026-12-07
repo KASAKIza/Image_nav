@@ -20,13 +20,30 @@ class PoseTracker:
     """SE(2) EKF: onboard odometry predicts, verified image poses correct."""
     INNOVATION_LIMIT = 11.345
 
-    def __init__(self,T_base_camera,*,position_process_sigma_per_sqrt_m=.03):
+    REANCHOR_MIN_INLIERS = 25
+    REANCHOR_REQUIRED_REJECTS = 3
+    REANCHOR_MAX_POSITION_M = 1.
+    REANCHOR_MAX_YAW_RAD = math.radians(45)
+    REANCHOR_POSITION_AGREEMENT_M = .25
+    REANCHOR_YAW_AGREEMENT_RAD = math.radians(15)
+
+    def __init__(self,T_base_camera,*,position_process_sigma_per_sqrt_m=.03,reanchor=False):
         self.T_base_camera=np.asarray(T_base_camera)
         self.position_process_sigma_per_sqrt_m = position_process_sigma_per_sqrt_m
         self.x=self.P=self.last_odometry=None
         self.epoch=None
+        self.reanchor = reanchor
+        self.correction_reason = None
+        self.clear_reanchor_candidate()
 
-    def reset(self):self.x=self.P=self.last_odometry=None
+    def clear_reanchor_candidate(self):
+        self._reanchor_innovation = None
+        self._reanchor_rejects = 0
+
+    def reset(self):
+        self.x=self.P=self.last_odometry=None
+        self.correction_reason = None
+        self.clear_reanchor_candidate()
 
     def predict(self,T_odometry_base,epoch):
         odom=np.asarray(T_odometry_base,float)
@@ -59,19 +76,48 @@ class PoseTracker:
         return np.diag([position_sigma**2,position_sigma**2,yaw_sigma**2])
 
     def correct(self,estimate,T_odometry_base,epoch):
-        if self.epoch is not None and epoch!=self.epoch:return False
+        if self.epoch is not None and epoch!=self.epoch:
+            self.correction_reason = 'epoch_mismatch'
+            self.clear_reanchor_candidate()
+            return False
         if self.last_odometry is None:self.predict(T_odometry_base,epoch)
         measurement=self.measurement(estimate,T_odometry_base)
         R=self.measurement_covariance(estimate)
         if self.x is None:
-            self.x=measurement;self.P=R.copy();return True
+            self.x=measurement;self.P=R.copy()
+            self.correction_reason = 'initialized'
+            return True
         error,S=self.innovation(measurement,R)
         # Standard 99% chi-square innovation test (3 degrees of freedom).
-        if error@np.linalg.solve(S,error)>self.INNOVATION_LIMIT:return False
+        if error@np.linalg.solve(S,error)>self.INNOVATION_LIMIT:
+            self.correction_reason = 'innovation_gate'
+            if self.reanchor and self._can_reanchor(error, getattr(estimate, 'inliers', 0)):
+                self.x=measurement;self.P=R.copy()
+                self.correction_reason = 'reanchored'
+                self.clear_reanchor_candidate()
+                return True
+            return False
+        self.clear_reanchor_candidate()
+        self.correction_reason = 'within_gate'
         gain=np.linalg.solve(S.T,self.P.T).T
         self.x+=gain@error;self.x[2]=float(wrap(self.x[2]))
         I=np.eye(3)-gain;self.P=I@self.P@I.T+gain@R@gain.T
         return True
+
+    def _can_reanchor(self, error, inliers):
+        if (inliers < self.REANCHOR_MIN_INLIERS
+                or np.linalg.norm(error[:2]) > self.REANCHOR_MAX_POSITION_M
+                or abs(error[2]) > self.REANCHOR_MAX_YAW_RAD):
+            self.clear_reanchor_candidate()
+            return False
+        first = self._reanchor_innovation
+        if first is None or (
+                np.linalg.norm(error[:2] - first[:2]) > self.REANCHOR_POSITION_AGREEMENT_M
+                or abs(wrap(error[2] - first[2])) > self.REANCHOR_YAW_AGREEMENT_RAD):
+            self._reanchor_innovation = error.copy()
+            self._reanchor_rejects = 0
+        self._reanchor_rejects += 1
+        return self._reanchor_rejects >= self.REANCHOR_REQUIRED_REJECTS
 
     def innovation(self, measurement, covariance):
         error = measurement - self.x
@@ -84,11 +130,12 @@ class PoseTracker:
 
 
 class ImageGoalNavigator:
-    def __init__(self,prepared,T_base_camera,robot,decision=None,*,position_process_sigma_per_sqrt_m=.03):
+    def __init__(self,prepared,T_base_camera,robot,decision=None,*,
+                 position_process_sigma_per_sqrt_m=.03,reanchor=False):
         self.database=VisualDatabase(str(prepared)+'/views')
         self.map=NavigationMap.load(str(prepared)+'/navigation.npz')
         self.tracker=PoseTracker(T_base_camera,
-            position_process_sigma_per_sqrt_m=position_process_sigma_per_sqrt_m)
+            position_process_sigma_per_sqrt_m=position_process_sigma_per_sqrt_m,reanchor=reanchor)
         self.robot=robot
         self.decision=decision or {'backend':'static'}
         self.goal=self.follower=self.route=None

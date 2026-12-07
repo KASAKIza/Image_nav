@@ -15,7 +15,8 @@ class TemporalNavigator(ImageGoalNavigator):
         from ..configuration import rig, intrinsics
         localization = config['gsnav'].get('localization', {})
         super().__init__(scene_root, rig(config), config['robot'], {'backend': 'static'},
-            position_process_sigma_per_sqrt_m=localization.get('position_process_sigma_per_sqrt_m', .03))
+            position_process_sigma_per_sqrt_m=localization.get('position_process_sigma_per_sqrt_m', .03),
+            reanchor=localization.get('reanchor', False))
         self.config = config; self.renderer = renderer; self.K = intrinsics(config)
         if localization.get('gaussian_atlas',False):
             from .atlas import GaussianAtlas,HybridDatabase
