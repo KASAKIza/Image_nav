@@ -6,3 +6,5 @@ assets/test2_corridor/gaussian_atlas.npz filter=lfs diff=lfs merge=lfs -text
 
 # The Go2 provenance manifest verifies raw file bytes.
 assets/go2_sim/** -text
+
+assets/new_map.zip filter=lfs diff=lfs merge=lfs -text
