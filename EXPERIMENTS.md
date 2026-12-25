@@ -10,6 +10,45 @@
 | 2026-12-06 | 可选定位改进 + 优先前进 | 对准路线时优先选通过足迹检查的前进动作 | 同一西侧、北侧及短程目标，种子 9101 | 西侧 81.0 → 41.2 s，门后原地转向 33.87 → 0.80 s。三条路线均到达，改进组均无接触 | [对照记录](DIAGNOSTICS.md#对准后优先前进对照)，数据在 `runs/aligned/` |
 | 2026-12-06 | 新增长程目标图 | 扩展过门后的导航距离 | `long_lower_hall` / `long_far_end` | 加载、定位及规划通过，路线长 15.6 / 22.7 m，完整配对待验证 | [目标图与运行方式](DIAGNOSTICS.md#新增长距离目标图) |
 
+## 主要结果与适用范围
+
+程序版本以 `47c8775` 为准。下面保留开发过程中的各次实测，包括后来被替代的配置和失败结果。用“原版”指未开改进的课程算法。脚本中的 `base` 已开定位与优先前进，`early` 还加了保守调速和恢复。两者都不同于原版。
+
+| 问题 | 实验与结果 | 可支持的结论 |
+| --- | --- | --- |
+| 能否通过西侧门洞 | 原版 90 s 超时，仅改定位 81.0 s 到达，再加优先前进 41.2 s 到达 | [单路线逐步对照](DIAGNOSTICS.md#对准后优先前进对照)证实该例的定位拒绝和过门后转向可以分别改善 |
+| 调速是否更快 | 种子 9101 的六条路线全部到达，`early` 与 `efficient` 平均仿真时间 27.94 → 24.23 s，缩短 13.3%。平均真值末距 0.120 → 0.153 m | 这组更快，但末距略增。扩展至 10 组配对，两版均到达 9/10，发生接触的任务从 4 次降至 2 次，不能据此宣称成功率提高 |
+| 主动恢复是否有用 | [可见箱子隔离试验](#隔离试验)从 0/3 到 3/3 通过，整墙仍为 0/3。四次 3DGS 回归均到达且未触发主动恢复 | 局部绕箱能力已验证。普通路线回归只说明未干扰这四次任务 |
+| 地面误停能否消除 | [原走廊单例](#地面误停复测)从 22.4 s 耗尽恢复次数变成 13.2 s 到达，两次均无碰撞 | 同目标复测通过，仍需在其他地图复测 |
+
+[下载逐回合汇总表](docs/navigation/motion-summary.csv) 可复核调速结果。表中 `actual_m` 为真值末距，`pivot_s` 为原地转向指令累计秒数，`failed` 行时间表示失败时刻。六条路线来自原走廊、教室和中庭，使用脚本生成的目标。表内 28 行包含 10 对 early / efficient 和 8 次 center，采集早于最后的地面过滤修复。下文 `runs/` 路径均为本机输出目录，检出仓库后需要自行生成。队友的[批量消融与结果](https://github.com/KASAKIza/Image_nav/blob/34859dcc871d5c56542243f9cce01a59646ce512/EXPERIMENTS.md)另行归档。
+
+## 复跑西侧对照
+
+在已配置环境的项目根目录用 Bash 执行。固定种子、起点、目标、90 s 时限，每组只切换功能。脚本为每次运行新建目录，原版超时也保留结果。
+
+```bash
+mkdir -p runs
+out=$(mktemp -d runs/west-XXXXXX)
+echo "$out"
+common=(--headless --case 0 --seed 9101 --initial-pose -2.03043 0.36527 0.07290 --goal-xy -10 -3 --max-seconds 90)
+run_west_trial() {
+    local trace="$out/$1.jsonl"
+    shift
+    bash scripts/run_go2_sim.sh "${common[@]}" "$@" --diagnostics "$trace" ||
+        tail -n 1 "$trace" | grep -q '"event": "result"' || return 1
+    bash scripts/python.sh -m go2_gs_image_nav.gsnav.diagnostic_report "$trace"
+}
+run_west_trial original
+run_west_trial robust --robust-localization
+run_west_trial aligned --robust-localization --forward-when-aligned
+run_west_trial full --efficient-nav --active-recovery
+```
+
+每组查看 `.jsonl` 最后一行及 `.summary.json`。有初始路线时还生成 `.png` 轨迹和 `.timeline.png` 时间轴。对比前核对日志的 `initial_pose`、`sensor_seed`、`rgb_sha256` 与相机内参。上述 `full` 对应当前完整组合，历史 41.2 s 对应 `aligned`。
+
+**成功判据**要求控制器报告到达，并且停车后评估距离不超过 0.22 m。即使距离很小，超时仍计失败。障碍接触与跌倒分列。仿真耗时不含地图加载、目标定位或首次准备时间。使用 `--goal-xy` 时，末距由 MuJoCo 机身真值到目标照片相机的已知平面位置计算。仅提供外部照片且没有真值标记时，程序以定位投影的目标为参照，不能把它当成独立的真实目标坐标。
+
 ## 新记录模板
 
 - 日期与提交
@@ -281,6 +320,8 @@ MOTION_CENTER=1 MOTION_SEED=9102 bash scripts/compare_motion.sh west classroom
 
 ### 复现
 
+跨地图命令要求先按[新地图准备与坐标](PROJECT_STATUS.md#新地图准备与坐标)生成教室和中庭缓存。
+
 ```bash
 bash scripts/run_go2_sim.sh --efficient-nav
 MOTION_PAIR=1 MOTION_SEED=9101 bash scripts/compare_motion.sh west classroom north short atrium atrium_reverse
@@ -335,6 +376,8 @@ MOTION_PAIR=1 MOTION_SEED=9103 bash scripts/compare_motion.sh west classroom
 
 18 次均无跌倒。三种子共用同一布局。整墙的旧版 7.2 至 10.4 s 即停止，新版会多花时间尝试绕行。日志和轨迹图在本机 `runs/motion/20261225-recovery/`，其中 `paths.png` 左为旧版，右为新版，红色为后退，绿色为绕行。9101 复跑的 JSONL 记录完全一致。
 
+![种子 9101 脱困对照。左为旧恢复，右为主动恢复。从上到下为可见箱子、漏检箱子和整墙。](docs/navigation/recovery.png)
+
 ### 3DGS 回归
 
 开发版在 1.2 s 就触发深度脱困，误将西侧正常转向当成卡滞，9101 失败（`runs/motion/20261225-125413/`）。修复后用原 3 s 超时并保留终点保护。9101 西侧和教室分别为 35.6、38.0 s，9102 为 65.8、41.6 s，4/4 到达。输入、逐帧指令和最终结果与未启用主动恢复的 efficient 组一致，均未触发主动脱困。这些结果只能验证未干扰正常路线。最终日志在 `runs/motion/20261225-125558/`、`runs/motion/20261225-125639/`。
@@ -348,17 +391,22 @@ MOTION_ESCAPE=1 MOTION_SEED=9102 bash scripts/compare_motion.sh west classroom
 bash scripts/python.sh -m unittest discover -s tests
 ```
 
-### 原走廊地面误停复测（2026-12-25）
+## 地面误停复测
+
+2026-12-25，原走廊。此处修复更新了此前深度保护中的地面判断，所有启用深度保护的组合均生效。
 
 同一轮 F8 快照 133124、133137 的原始深度触发 0.541、0.532 m 停车。按重力方向估计局部水平面，仅在两侧有连续支持且估计位姿对应地图格可通行时过滤低点。重放两帧的最近读数变为 1.15、0.95 m，仍可能限速。
 
-使用首帧记录的轨迹起点近似重建初始位姿，目标图沿用快照 goal.png，相机参数由 metadata.json 的 goal_K 写入 goal.camera.json。下列文件均在本地。修复前后各跑一次，保持下列参数一致，输出分别为 before.jsonl、after.jsonl。
+使用首帧记录的轨迹起点近似重建初始位姿，目标图沿用快照 goal.png，相机参数由 metadata.json 的 goal_K 写入 goal.camera.json。[目标图](docs/navigation/floor/goal.png)和[相机参数](docs/navigation/floor/goal.camera.json)随文档保留。历史修复前后各跑一次，本机记录分别为 before.jsonl、after.jsonl。以下命令复跑修复后版本，重复运行会新建目录。
 
 ```bash
+mkdir -p runs
+out=$(mktemp -d runs/floor-XXXXXX)
+echo "$out"
 bash scripts/run_go2_sim.sh --headless --efficient-nav --active-recovery --seed 9101 \
-  --initial-pose -0.87336 -3.65869 -0.04075 --goal runs/floor_check/goal.png \
-  --max-seconds 45 --diagnostics runs/floor_check/repeat.jsonl
+  --initial-pose -0.87336 -3.65869 -0.04075 --goal docs/navigation/floor/goal.png \
+  --max-seconds 45 --diagnostics "$out/repeat.jsonl"
 bash scripts/python.sh scripts/probe_depth_guard.py
 ```
 
-改前 22.4 s 脱困耗尽，改后 13.2 s 到达并停车，两次均无碰撞。用最后一帧机身真值到原快照 goal_marker 的平面距离独立评估，分别为 3.693 m 和 0.075 m。该标记仅用于离线评估。另测地图未标注的仿真墙，关闭深度保护发生接触，开启后最近机身中心距墙 0.499 m，无接触。单例结果不代表其他地图的成功率。
+改前 22.4 s 脱困耗尽，改后 13.2 s 到达并停车，两次均无碰撞。用最后一帧机身真值到原快照 goal_marker 的平面距离独立评估，分别为 3.693 m 和 0.075 m。原标记为 (-4.779906, -2.873784) m，仅用于离线评估。可从最后一个 tick 的 true 前两项复算平面距离。照片模式日志中 actual_remaining_m 使用投影目标，改后为 0.071 m，两种口径略有差别。另测地图未标注的仿真墙，关闭深度保护发生接触，开启后最近机身中心距墙 0.499 m，无接触。单例结果不代表其他地图的成功率。
