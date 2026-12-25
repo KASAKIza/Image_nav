@@ -32,7 +32,8 @@ bash scripts/run_go2_sim.sh --efficient-nav --active-recovery
 | 希望观察的版本 | 启动脚本后追加的参数 |
 | --- | --- |
 | 原版导航行为 | 不加改进开关 |
-| 上表第二行或第三行 | `--robust-localization`，第三行再加 `--forward-when-aligned` |
+| 仅改定位 | `--robust-localization` |
+| 定位加优先前进 | `--robust-localization --forward-when-aligned` |
 | 综合导航 | `--efficient-nav` 已包含上述两项，还启用调速、深度保护、里程计标定、窄道及终点控制和基础恢复 |
 | 综合导航加主动脱困 | `--efficient-nav --active-recovery`，允许受限后退和局部绕行 |
 
@@ -124,7 +125,13 @@ flowchart TD
     RGBD -->|"Last four RGB-D frames"| Policy
     Policy -->|"Candidate action scores"| Action["Action selection"]
     Route --> Action
-    Action -->|"Forward and yaw velocity"| Go2["Go2 motion control in MuJoCo"]
+    Action -->|"Default"| Go2["Go2 motion control in MuJoCo"]
+    Action -->|"Optional"| Motion["Speed control, depth checks and recovery"]
+    RGBD --> Motion
+    Route --> Motion
+    Pose --> Motion
+    Motion -->|"Checked command"| Go2
+    Motion -.->|"Replan after recovery"| Route
     Go2 --> Sensors["Simulated sensors"]
     Map --> Sensors
     Sensors --> RGBD
@@ -139,6 +146,9 @@ flowchart TD
 | Subgoal generation | [gsnav/guide.py](gsnav/guide.py) | Select and update a nearby subgoal along the route. |
 | Local policy | [gsnav/model.py](gsnav/model.py) | Process RGB-D history and a subgoal image to predict candidate actions and a short path. |
 | Action selection | [gsnav/navigator.py](gsnav/navigator.py) | Rank policy actions using route guidance and turn continuity. |
+| Adaptive control | [gsnav/motion.py](gsnav/motion.py), [gsnav/local_motion.py](gsnav/local_motion.py), [gsnav/odometry_scale.py](gsnav/odometry_scale.py) | Calibrate forward odometry, adapt speed and check depth along the route. |
+| Recovery | [gsnav/recovery.py](gsnav/recovery.py) | Check the retreat path and score local detours before replanning. |
+| Map selection and diagnostics | [gsnav/map_selection.py](gsnav/map_selection.py), [gsnav/fault_snapshot.py](gsnav/fault_snapshot.py), [gsnav/diagnostic_report.py](gsnav/diagnostic_report.py) | Prepare course scans, save F8 snapshots and plot headless traces. |
 | Simulated observations | [gsnav/sim_sensors.py](gsnav/sim_sensors.py) | Apply RGB-D disturbances and accumulate odometry error from simulated motion. |
 | Simulation | [gsnav/live_sim.py](gsnav/live_sim.py), [gsnav/quadruped.py](gsnav/quadruped.py) | Run the navigation loop and execute velocity commands with the articulated Go2 model. |
 
@@ -166,6 +176,7 @@ The default configuration is [config/baseline.json](config/baseline.json).
 
 ```text
 assets/
+├── new_map.zip         # Three course scans (Git LFS), prepared under runs/new_maps/
 ├── scan/               # Source 3DGS PLY
 ├── test2_corridor/     # Traversability grid and localization data
 ├── go2_sim/            # Go2 simulation model and locomotion assets
@@ -175,7 +186,7 @@ assets/
 
 The prepared scene stores the 2D traversability grid in `navigation.npz`, localization reference views and features in `views/`, and candidate views for render comparison in `gaussian_atlas.npz`.
 
-To use a different map, create a scene configuration with the `configure` subcommand and build the scene cache with `prepare --config <config-file>`. The scene axes, metric scale, and camera calibration must match the prepared cache. [Scene configuration](gsnav/configure.py) · [Map preparation](prepare.py) · [Gaussian view cache](gsnav/atlas.py)
+For the three additional course scans, use the desktop map selector or follow the [cache preparation steps](PROJECT_STATUS.md#新地图准备与坐标). To use a custom map, create a scene configuration with the `configure` subcommand and build the scene cache with `prepare --config <config-file>`. The scene axes, metric scale, and camera calibration must match the prepared cache. [Scene configuration](gsnav/configure.py) · [Map preparation](prepare.py) · [Gaussian view cache](gsnav/atlas.py)
 
 ## Training
 

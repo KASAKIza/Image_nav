@@ -9,6 +9,16 @@
 | 2026-12-06 | `9779ec1` + 可选定位改进 | 提高 EKF 平移过程噪声 | 西侧、北侧与显式短程，同目标照片及种子 9101 | 西侧由 90 s 超时变为 81 s 到达，创新拒绝 12 → 0。北侧仍到达。短程仍到达并新增接触 | [对照结果与复现命令](DIAGNOSTICS.md#定位改进对照)，改进数据在 `runs/localization/` |
 | 2026-12-06 | 可选定位改进 + 优先前进 | 对准路线时优先选通过足迹检查的前进动作 | 同一西侧、北侧及短程目标，种子 9101 | 西侧 81.0 → 41.2 s，门后原地转向 33.87 → 0.80 s。三条路线均到达，改进组均无接触 | [对照记录](DIAGNOSTICS.md#对准后优先前进对照)，数据在 `runs/aligned/` |
 | 2026-12-06 | 新增长程目标图 | 扩展过门后的导航距离 | `long_lower_hall` / `long_far_end` | 加载、定位及规划通过，路线长 15.6 / 22.7 m，完整配对待验证 | [目标图与运行方式](DIAGNOSTICS.md#新增长距离目标图) |
+| 2026-12-24 | 直道加速与基础恢复 | 检查加速条件和低进度恢复 | 西侧等，9101 | 西侧 41.2 → 40.6 s，未触发恢复，不能据此评价脱困 | [记录与复现](#motion-first) |
+| 2026-12-24 | MuJoCo 空地标定 | 比较急停和缓停 | 最高指令 1.50 m/s，无随机扰动 | 1.50 档急停跌倒 5 次，缓停 0 次。1.50 仅用于标定 | [记录与复现](#speed-test) |
+| 2026-12-24 | 分档调速 | 比较 0.5 和 1.0 m/s 上限 | 中庭 9101–9103，西侧 9101 | 中庭均值 38.33 → 34.47 s，西侧两组均为 40.6 s | [记录与复现](#speed-cap) |
+| 2026-12-24 | 提前巡航 | 放宽直路起步条件 | 中庭 9101–9103 | 均值 34.47 → 24.14 s，三次均到达且无接触 | [记录与复现](#early-atrium) |
+| 2026-12-24 | 提前巡航跨地图复核 | 检验提速能否迁移 | 三张地图六条路线，9101 | 中庭双向提速，其余四条指令不变。两组均到达 6/6，教室均有接触 | [记录与复现](#early-maps) |
+| 2026-12-24 | 局部调速与 RGB-D 检查 | 合成墙停车和扫描场景回归 | 隔离试验及六条路线，9101 | 有深度保护时未撞墙。导航到达 6/6 → 4/6，西侧和教室失败 | [记录与复现](#depth-guard) |
+| 2026-12-25 | 窄道与终点修正 | 复测西侧、教室退化 | 六条路线 9101，另两条 9102 | 9101 恢复到 6/6，教室仍有接触。9102 教室失败 | [记录与复现](#passage-retest) |
+| 2026-12-25 | 综合导航 efficient | 减少巡航急减速和终点绕转 | 9101–9103，共十组配对 | 9101 六路线均值 27.94 → 24.23 s。十组中两版均到达 9/10 | [记录与复现](#efficient-pairs) |
+| 2026-12-25 | 主动脱困 | 受限后退、绕行和重规划 | 隔离试验 9101–9103，另有四次 3DGS 回归 | 可见箱子通过 0/3 → 3/3，整墙仍为 0/3。四次导航均未触发脱困 | [记录与复现](#escape-trials) |
+| 2026-12-25 | 地面误停修复 | 用局部高度和地图过滤低点 | 原走廊 F8 目标，9101 | 改前 22.4 s 恢复耗尽，改后 13.2 s 到达，真值末距 0.075 m，均无接触 | [记录与复现](#floor-retest) |
 
 ## 主要结果与适用范围
 
@@ -51,6 +61,8 @@ run_west_trial full --efficient-nav --active-recovery
 
 ## 新记录模板
 
+新增一轮实验时，在文末保留详细记录，并在页首表格追加一行链接到对应章节。若结论发生变化，同步更新主要结果和项目状态。
+
 - 日期与提交
 - 假设、对照组和改动
 - GPU、驱动、Python、CUDA 与依赖版本
@@ -58,6 +70,8 @@ run_west_trial full --efficient-nav --active-recovery
 - 完整复现命令、重复次数与日志位置
 - 到达状态、仿真用时、真实及估计剩余距离、视觉更新、碰撞及跌倒
 - 观察、失败原因与后续验证
+
+<a id="motion-first"></a>
 
 ## 2026-12-24　可选直道加速与卡滞恢复
 
@@ -120,6 +134,8 @@ MOTION_SEED=9103 bash scripts/compare_motion.sh atrium west
 
 西侧 9103 两组均在终点附近失败。base 在 90 秒时真值剩余 0.053 米、估计 0.432 米，motion 在 73.6 秒时真值剩余 0.125 米、估计 0.438 米。仅靠停止、转向和重新规划未能解决估计偏差。建议优先检查连续视觉未匹配时的定位恢复，与队友的连续拒绝处理分开验证。三种种子仅为初测，不能外推至所有地图。
 
+<a id="speed-test"></a>
+
 ## 2026-12-24　MuJoCo 空地速度与停车测试（最高指令 1.50 m/s）
 
 基于 `b89579b` 工作树，仅对测试实例放宽前进限幅，保留原步态网络和跌倒判据。正常导航上限不变。空地起点 (0,0,0)，无随机扰动，每次重置。每档直接起步或从 0.35 m/s 按 0.35 m/s² 加速，到达设定指令 1 秒后测 5.00 / 5.08 / 5.16 秒，改变停车时机。每种停车方式共 42 条确定性记录，非独立随机样本，0.35 档两种起步相同。配对检查确认停车前实测速度和横向偏移一致。
@@ -144,6 +160,8 @@ bash scripts/python.sh scripts/probe_go2_speed.py --extended --smooth-stop > run
 
 7 次跌倒均发生在急停后。缓停未跌倒但需要更大预留距离。仅验证空地直行，未验证转弯、障碍和视觉定位。建议下一步先测 0.80 m/s 导航。
 
+<a id="speed-cap"></a>
+
 ## 2026-12-24　分档加速上限 1.0 m/s
 
 沿用前述软硬件、成功判据与路线，开启定位、优先前进、自动加速和卡滞恢复。`--adaptive-speed` 现在默认上限 1.0，可用 `--speed-cap 0.5` 复现前一版。未开自动加速时控制参数不变。普通对照脚本保留 0.5 档，设置 MOTION_SWEEP 后比较两个上限。
@@ -167,6 +185,8 @@ MOTION_SWEEP=1 MOTION_SEED=9102 bash scripts/compare_motion.sh atrium
 MOTION_SWEEP=1 MOTION_SEED=9103 bash scripts/compare_motion.sh atrium
 ```
 
+<a id="early-atrium"></a>
+
 ## 2026-12-24　中庭直路提前加速
 
 起点估计位姿前 0.45 m 的路径点方向误差约 16°，但整条初始路线相对起终点连线最大横向偏差仅 0.105 m。旧版 1.0 档要求方向误差不超过 8°、净空至少 0.85 m，起点净空约 0.68 m，因此没有一开始就加速。
@@ -179,7 +199,7 @@ MOTION_SWEEP=1 MOTION_SEED=9103 bash scripts/compare_motion.sh atrium
 | 9102 | 35.0 s | 25.6 s | 24.20 s | 0.128 m |
 | 9103 | 33.8 s | 25.2 s | 24.40 s | 0.115 m |
 
-同上节中庭配对条件和成功标准。上一版平均 34.47 s，新版平均 24.14 s，减少约 30%。三次新版均在 1.9 s 首次下发 1.0 m/s 指令，累计维持约 4.63 s，真值 XY 连续 1 秒最大净位移约 0.96 m。均到达，无接触、跌倒、视觉未匹配或拒绝。X 在 0 至 3.5 m 区段，按真值机身中心所在栅格查询的最小障碍净空从 0.70 m 降到 0.65 m，这个数未扣除机身宽度。尚未验证其他场景。上一版、仅放宽直路条件和最终版分别见 `runs/motion/20261224-220429/`、`runs/motion/early/`、`runs/motion/early-steer/`。
+同上节中庭配对条件和成功标准。上一版平均 34.47 s，新版平均 24.14 s，减少约 30%。三次新版均在 1.9 s 首次下发 1.0 m/s 指令，累计维持约 4.63 s，真值 XY 连续 1 秒最大净位移约 0.96 m。均到达，无接触、跌倒、视觉未匹配或拒绝。X 在 0 至 3.5 m 区段，按真值机身中心所在栅格查询的最小障碍净空从 0.70 m 降到 0.65 m，这个数未扣除机身宽度。本轮仅测中庭，后续见[跨地图复核](#early-maps)。上一版、仅放宽直路条件和最终版分别见 `runs/motion/20261224-220429/`、`runs/motion/early/`、`runs/motion/early-steer/`。
 
 复现新版用下列命令。种子可替换为 9102、9103，加 `--no-early-cruise` 可复现上一版。
 
@@ -188,6 +208,8 @@ bash scripts/run_go2_sim.sh --headless --config runs/new_maps/atrium.json --seed
   --initial-pose -5.075 -4.475 0 --goal-xy 9.025 -4.475 --max-seconds 100 \
   --robust-localization --forward-when-aligned --adaptive-speed --speed-cap 1.0 --stuck-recovery
 ```
+
+<a id="early-maps"></a>
 
 ## 2026-12-24　提前加速跨地图复核
 
@@ -211,6 +233,8 @@ MOTION_EARLY=1 MOTION_SEED=9101 bash scripts/compare_motion.sh atrium_reverse we
 ```
 
 本机 `runs/motion/20261224-224939/` 保存 12 条 JSONL、轨迹、时间轴及汇总。额外核验脚本 `verify.py` 和 `comparison.csv` 仅在本批目录内。起点、目标与超时见 `scripts/compare_motion.sh`。
+
+<a id="depth-guard"></a>
 
 ## 2026-12-24　局部速度规划与 RGB-D 前向检查（实验开关）
 
@@ -245,7 +269,9 @@ MOTION_LOCAL=1 MOTION_SEED=9101 bash scripts/compare_motion.sh west classroom no
 | west | 40.60 | 58.60 失败 | 0.401 | 无 → 有 |
 | classroom | 42.60 | 43.60 失败 | 0.199 | 有 → 有 |
 
-旧版完成 6/6，新版完成 4/6，两组均无跌倒。两次失败均为 `recovery_no_progress`。西侧约 34.77 s 首次记录左前足接触，当时指令为原地转向（0 m/s，0.5 rad/s），前向检查处于 idle。教室结束时估计距离为 0.253 m，虽真值在半径内，程序未确认到达停车。后续优先在这两条路线上分别只换调速和只加深度检查，核对转向足迹和终点停车行为，再决定是否推广。
+旧版完成 6/6，新版完成 4/6，两组均无跌倒。两次失败均为 `recovery_no_progress`。西侧约 34.77 s 首次记录左前足接触，当时指令为原地转向（0 m/s，0.5 rad/s），前向检查处于 idle。教室结束时估计距离为 0.253 m，虽真值在半径内，程序未确认到达停车。后续已分开复测调速与深度检查，详见[西侧及教室失败复测](#passage-retest)。
+
+<a id="passage-retest"></a>
 
 ## 2026-12-25　西侧及教室失败复测
 
@@ -303,6 +329,8 @@ MOTION_CENTER=1 MOTION_SEED=9102 bash scripts/compare_motion.sh west classroom
 
 本机 `runs/motion/20261225-001755/comparison.csv` 记录各 center 批次，旁边的 `check_results.py` 核验输入配置、目标图哈希、起点、种子及停稳后的真值距离。运行 `bash scripts/python.sh -m unittest discover -s tests` 通过 44 项测试。独立合成墙实验复测时，启用深度保护组未接触，机身中心到墙最近 0.499 m。
 
+<a id="efficient-pairs"></a>
+
 ## 2026-12-25　减少巡航急减速和终点绕转
 
 保留原启动行为，`--efficient-nav` 启用本轮组合，包括上一节的定位、调速、防撞、恢复、窄道和末段控制。默认最高速度 1 m/s。控制使用估计位姿、规划路径、深度和已下发指令。原始预训练权重和到达判据保持不变。
@@ -355,6 +383,8 @@ MOTION_PAIR=1 MOTION_SEED=9103 bash scripts/compare_motion.sh west classroom
 本机 `runs/motion/` 下，9101 保守版来自 `20261224-224939`，上一版来自 `20261225-001617` 与 `20261225-001918`，本轮来自 `20261225-120512`。9102 保守版来自 `20261225-115821`，上一版来自 `20261225-001755`，本轮来自 `20261225-120513`。9103 配对数据在 `20261225-120529`。核对脚本和汇总表在 `20261225-120512/check.py` 与 `summary.csv`。测试命令 `bash scripts/python.sh -m unittest discover -s tests`，49 项通过。
 9102 在 `20261225-120647` 重跑，两条路线的 result 记录均与 `20261225-120513` 一致，未重复计入样本。
 
+<a id="escape-trials"></a>
+
 ## 2026-12-25　主动脱困（仿真可选项）
 
 `bash scripts/run_go2_sim.sh --efficient-nav --active-recovery` 开启。单独运行 `--efficient-nav` 保留上一版。新增开关自动启用卡滞监测和深度保护。
@@ -390,6 +420,8 @@ MOTION_ESCAPE=1 MOTION_SEED=9101 bash scripts/compare_motion.sh west classroom
 MOTION_ESCAPE=1 MOTION_SEED=9102 bash scripts/compare_motion.sh west classroom
 bash scripts/python.sh -m unittest discover -s tests
 ```
+
+<a id="floor-retest"></a>
 
 ## 地面误停复测
 

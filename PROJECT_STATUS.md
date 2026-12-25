@@ -76,6 +76,17 @@ bash scripts/python.sh -c 'from go2_gs_image_nav.gsnav.map_selection import prep
 - 无界面 `case 0` 到达目标，仿真耗时 12.5 秒，真实剩余距离 0.161 米，11 次视觉更新被接受，未碰撞、未跌倒。
 - WSLg 桌面窗口已验证场景、目标、实时 RGB 和子目标四个画面，并确认自动导航可执行控制周期。
 
+### 后续验证
+
+| 阶段 | 已验证内容 | 仍需区分 |
+| --- | --- | --- |
+| 12 月 6 日 | [西侧门洞](DIAGNOSTICS.md#对准后优先前进对照)从 90 s 超时改善到 41.2 s 到达 | 只开启定位与优先前进 |
+| 12 月 24 日 | [中庭双向提速](EXPERIMENTS.md#early-maps)，六条路线均到达 | 后续局部调速与深度检查一度导致[两条路线失败](EXPERIMENTS.md#depth-guard) |
+| 12 月 25 日 | [综合调速](EXPERIMENTS.md#efficient-pairs)在六路线对照中平均用时减少 13.3%，[主动脱困](EXPERIMENTS.md#escape-trials)通过三次可见箱子试验 | 十组配对的到达率持平。绕箱为隔离试验 |
+| 代码版本 `47c8775` | [F8 误停复测](EXPERIMENTS.md#floor-retest)通过，59 项单元测试通过 | 修复后只复测了该走廊目标和隔离墙，未重跑全部路线 |
+
+在项目根目录执行 `bash scripts/python.sh -m unittest discover -s tests` 检查单元测试。完整实验按[时间顺序](EXPERIMENTS.md)查阅。
+
 ## 遗留事项
 
 - 首次验收只覆盖上述预设用例，后续已补充多地图和多种子实验。六张新图逐张配对、地面过滤更新后的全量回归及实机表现仍待验证。
