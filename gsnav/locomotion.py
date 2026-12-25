@@ -28,6 +28,7 @@ class Go2VelocityController:
         self.action_scale = np.tile([.125, .25, .25], 4)
         self.target = self.default.copy()
         self.action = np.zeros(12)
+        self.forward_limit = .5
         self.command = np.zeros(2)
         self.reset()
 
@@ -44,7 +45,7 @@ class Go2VelocityController:
         values = np.array([vx, wz], dtype=float)
         if not np.isfinite(values).all():
             raise ValueError('Velocity command must be finite')
-        self.command = np.clip(values, [-.5, -1.], [.5, 1.])
+        self.command = np.clip(values, [-.5, -1.], [self.forward_limit, 1.])
 
     def apply(self, data):
         moving = bool(np.linalg.norm(self.command) > 1e-5)

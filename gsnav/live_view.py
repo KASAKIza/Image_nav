@@ -1,5 +1,6 @@
 """Desktop controls, a scanned third-person view and navigation previews."""
 from concurrent.futures import ThreadPoolExecutor
+from zipfile import BadZipFile
 import time
 import tkinter as tk
 from tkinter import filedialog, ttk
@@ -7,13 +8,21 @@ from tkinter import filedialog, ttk
 import numpy as np
 from PIL import Image, ImageTk
 
+from ..configuration import DEFAULT_CONFIG
 from ..goal import load_goal
+from .fault_snapshot import FaultRecorder
+from .map_selection import COURSE_MAPS, prepare_course_map
 from .scene_view import SceneView
 
 
 class Application:
-    def __init__(self, root, session):
+    def __init__(self, root, session, *, load_map, initial_map, initial_config):
         self.root, self.session = root, session
+        self.faults = FaultRecorder(session)
+        self.load_map = load_map
+        self.initial_config = initial_config
+        self.initial_map = self.current_map = initial_map
+        self.loading_map = None
         root.title("Go2 图像目标导航 · MuJoCo 实时仿真")
         self.scene_view = SceneView(session)
         self.show_ceiling = tk.BooleanVar(value=False)
@@ -47,20 +56,24 @@ class Application:
 
         panel = ttk.Frame(container, padding=(12, 0, 0, 0))
         panel.grid(row=0, column=1, sticky="n")
+        map_controls = ttk.Frame(panel)
+        map_controls.pack(fill="x")
+        ttk.Label(map_controls, text="地图").pack(side="left", padx=(0, 6))
+        choices = ["原走廊", *COURSE_MAPS]
+        if initial_map != "原走廊":
+            choices.insert(0, initial_map)
+        self.map_choice = tk.StringVar(value=initial_map)
+        self.map_picker = ttk.Combobox(map_controls, textvariable=self.map_choice,
+                                       values=choices, state="readonly", width=14)
+        self.map_picker.pack(side="left")
+        ttk.Button(map_controls, text="保存故障 (F8)", command=self.save_fault).pack(side="left", padx=8)
+        root.bind("<F8>", self.save_fault)
+        self.map_picker.bind("<<ComboboxSelected>>", self.switch_map)
         ttk.Label(panel, text="通行网格 · +X 向右，+Y 向上").pack(anchor="w")
-        grid = session.scene.map
-        self.map_scale = min(458/grid.free.shape[0], 265/grid.free.shape[1])
-        self.map_w, self.map_h = [round(n*self.map_scale) for n in grid.free.shape]
-        self.map = tk.Canvas(panel, width=self.map_w, height=self.map_h, highlightthickness=0)
+        self.map = tk.Canvas(panel, highlightthickness=0)
         self.map.pack(pady=6)
         self.map.bind("<Button-1>", self.pick)
-        pixels = np.full((*grid.free.shape, 3), [35, 45, 55], np.uint8)
-        pixels[grid.floor] = [113, 128, 140]
-        pixels[grid.free] = [214, 225, 217]
-        pixels[grid.obstacles] = [138, 87, 70]
-        background = Image.fromarray(pixels.transpose(1, 0, 2)[::-1])
-        self.map_image = ImageTk.PhotoImage(background.resize((self.map_w, self.map_h), Image.Resampling.NEAREST))
-        self.map.create_image(0, 0, anchor="nw", image=self.map_image)
+        self.draw_map()
         ttk.Label(panel, text="浅色可选目标 · 棕色障碍 · 灰色地面支持 · 深色未确认").pack(anchor="w", pady=(0, 6))
 
         buttons = ttk.Frame(panel)
@@ -84,10 +97,53 @@ class Application:
         ttk.Label(panel, textvariable=self.metrics, wraplength=450).pack(anchor="w")
         ttk.Label(panel, textvariable=self.notice, wraplength=450, foreground="#933b26").pack(anchor="w", pady=(5, 0))
         ttk.Label(panel, text="蓝线为实际轨迹，橙线为规划路线，绿点为当前子目标。").pack(anchor="w", pady=(8, 0))
-        root.bind("<space>", lambda _: self.pause() if session.status == "running" else self.start())
+        root.bind("<space>", lambda _: self.pause() if self.session.status == "running" else self.start())
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.draw()
         root.after(10, self.tick)
+
+    def save_fault(self, event=None):
+        if self.job is not None:
+            self.notice.set("正在加载，请稍后再按 F8")
+            return
+        try:
+            folder = self.faults.save(self.current_map)
+            self.notice.set(f"已保存到 runs/faults/{folder.name}")
+        except Exception as error:
+            self.notice.set(f"故障记录保存失败：{error}")
+
+    def draw_map(self):
+        grid = self.session.scene.map
+        scale = min(458 / grid.free.shape[0], 265 / grid.free.shape[1])
+        self.map_w, self.map_h = [max(1, round(n * scale)) for n in grid.free.shape]
+        self.map.configure(width=self.map_w, height=self.map_h)
+        pixels = np.full((*grid.free.shape, 3), [35, 45, 55], np.uint8)
+        pixels[grid.floor] = [113, 128, 140]
+        pixels[grid.free] = [214, 225, 217]
+        pixels[grid.obstacles] = [138, 87, 70]
+        background = Image.fromarray(pixels.transpose(1, 0, 2)[::-1])
+        self.map_image = ImageTk.PhotoImage(background.resize((self.map_w, self.map_h), Image.Resampling.NEAREST))
+        self.map.delete("all")
+        self.map.create_image(0, 0, anchor="nw", image=self.map_image)
+
+    def switch_map(self, _event):
+        name = self.map_choice.get()
+        if self.job is not None or name == self.current_map:
+            self.map_choice.set(self.current_map)
+            return
+        self.session.stop()
+        self.loading_map = name
+        self.map_picker.configure(state="disabled")
+        self.notice.set("")
+        self.status.set(f"正在加载 {name}，首次使用需要生成地图缓存…")
+        self.job = self.worker.submit(self.open_map, name)
+
+    def open_map(self, name):
+        if name in COURSE_MAPS:
+            path = prepare_course_map(name)
+        else:
+            path = self.initial_config if name == self.initial_map else DEFAULT_CONFIG
+        return self.load_map(path)
 
     def world_to_pixel(self, xy):
         grid = self.session.scene.map
@@ -197,9 +253,19 @@ class Application:
         distances = "" if estimated is None else f"\n目标剩余　估计 {estimated:.2f} m / 实际 {actual:.2f} m"
         counts = s.visual_counts
         visual = f"\n视觉定位　接受 {counts['accepted']} / 未匹配 {counts['no_match']} / 拒绝 {counts['rejected']}"
+        motion = ""
+        if s.motion is not None:
+            modes = dict(passage="窄道对准", reverse="沿原路后退", settle="等待站稳", detour="绕行障碍",
+                         normal="常速策略", cruise="直道加速", stop="卡滞停车",
+                         scan="转向观察", replan="重新规划", retry="尝试通行", blocked="等待安全动作")
+            mode = modes[s.motion.mode] if s.status == "running" else "待命"
+            if s.status == "running":
+                mode = {"stop": "前方障碍停车", "missing": "深度不足停车", "hold": "等待确认",
+                        "slow": "前方障碍减速", "pivot": "避障原地转向"}.get(s.motion.depth_state, mode)
+            motion = f"\n运动控制　{mode}　尝试 {s.motion.attempts} 次　恢复移动 {s.motion.resumed} 次"
         self.metrics.set(
             f"仿真 {s.step_index*s.control_period:.1f} s　速度指令 {vx:.2f} m/s / {wz:.2f} rad/s"
-            + distances + visual)
+            + distances + visual + motion)
         self.draw_pending = False
 
     def tick(self):
@@ -208,10 +274,23 @@ class Application:
         now = time.monotonic()
         if self.job is not None and self.job.done():
             try:
-                self.job.result()
-            except (ValueError, RuntimeError) as error:
+                result = self.job.result()
+                if self.loading_map is not None:
+                    view = SceneView(result)
+                    self.scene_view.close()
+                    self.session, self.scene_view = result, view
+                    self.faults = FaultRecorder(result)
+                    self.current_map = self.loading_map
+                    self.drag = None
+                    self.draw_map()
+            except (ValueError, RuntimeError, OSError, KeyError, BadZipFile) as error:
                 self.notice.set(str(error))
-            self.job = None
+            finally:
+                if self.loading_map is not None:
+                    self.map_choice.set(self.current_map)
+                    self.map_picker.configure(state="readonly")
+                    self.loading_map = None
+                self.job = None
             self.next_tick = now
             self.last_draw = 0.
             self.draw_pending = True
@@ -225,6 +304,9 @@ class Application:
                 try:
                     for _ in range(ticks):
                         self.session.tick()
+                        self.faults.record()
+                        if self.session.status not in ("running", "braking"):
+                            break
                 except (ValueError, RuntimeError) as error:
                     self.session.finish("failed", str(error))
                 self.next_tick = max(self.next_tick + ticks*period, now)
@@ -242,9 +324,10 @@ class Application:
         self.root.destroy()
 
 
-def run(session, *, autostart=False):
+def run(session, *, autostart=False, load_map, initial_map, initial_config):
     root = tk.Tk()
-    application = Application(root, session)
+    application = Application(root, session, load_map=load_map,
+                              initial_map=initial_map, initial_config=initial_config)
     if autostart:
         root.after(250, application.start)
     root.mainloop()

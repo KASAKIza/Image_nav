@@ -57,13 +57,30 @@ class Session:
 
     def reset(self):
         self.plant.initialise()
-        self.controller = make_controller(self.config["robot"])
+        robot = self.config["robot"]
+        if self.config["gsnav"].get("adaptive_speed"):
+            # Keep the learned policy's original action scale.
+            limit = self.config["gsnav"].get("speed_cap", 1.)
+            if limit not in (.5, .8, 1.):
+                raise ValueError("Invalid adaptive speed cap")
+            robot = dict(robot, maximum_speed=limit)
+            self.plant.controller.forward_limit = limit
+        self.controller = make_controller(robot)
         self.command = np.zeros(2)
         self.reset_navigation()
         self.status, self.reason = "ready", None
         self.capture()
 
     def reset_navigation(self):
+        self.calibration = None
+        if self.config["gsnav"].get("calibrate_odometry"):
+            from .odometry_scale import ForwardScale
+            minimum = 6 if self.config["gsnav"].get("precision_approach") else 3
+            self.calibration = ForwardScale(min_samples=minimum)
+        self.motion = None
+        if any(self.config["gsnav"].get(key) for key in ("adaptive_speed", "stuck_recovery", "depth_guard")):
+            from .motion import MotionSupervisor
+            self.motion = MotionSupervisor(self.navigator, self.config)
         self.epoch += 1
         self.sensors.reset(self.plant.xyyaw)
         self.visual_counts = dict(accepted=0, no_match=0, rejected=0)
@@ -141,6 +158,12 @@ class Session:
     def apply_visual(self, frame, estimate):
         details = None if self.diagnostics is None else self.diagnostics.visual_input(frame, estimate)
         _, accepted = self.navigator.apply_image_pose(frame, estimate)
+        if accepted and self.calibration is not None:
+            self.calibration.observe(frame, estimate)
+            self.navigator.tracker.forward_scale = self.calibration.scale
+            if details is not None:
+                details["forward_scale"] = self.navigator.tracker.forward_scale
+                details["scale_samples"] = len(self.calibration.ratios)
         if self.diagnostics is not None:
             self.diagnostics.visual_output(details, accepted)
         self.visual_counts["accepted" if accepted else "rejected"] += 1
@@ -194,6 +217,25 @@ class Session:
                 self.pending = None
             try:
                 reference = self.navigator.reference(applied_command=self.command)
+                now = self.step_index*self.control_period
+                fresh = self.motion is not None and self.motion.frame_id != self.frame.frame_id
+                if (self.motion is not None and self.navigator.follower.completed
+                        and self.motion.finish_step(self.navigator, self.command)):
+                    self.navigator.follower.completed = False
+                if self.motion is not None and not self.navigator.follower.completed:
+                    reference = self.motion.update(self.navigator, reference, self.command, now)
+                    if fresh and self.diagnostics is not None:
+                        escape = self.motion.escape
+                        self.diagnostics.write("motion", mode=self.motion.mode,
+                            recovery_reason=escape.reason if escape else None,
+                            backed_m=escape.backed if escape else None,
+                            detour_xy=escape.waypoints if escape else None,
+                            attempts=self.motion.attempts, resumed=self.motion.resumed, target=reference,
+                            position_sigma_m=float(np.sqrt(max(self.navigator.tracker.P.diagonal()[:2]))),
+                            local_clear_m=self.motion.clear_m, obstacle_m=self.motion.obstacle_m,
+                            depth_state=self.motion.depth_state,
+                            commanded_m=self.motion.monitor.distance,
+                            odometry_m=self.motion.monitor.displacement)
             except ValueError as error:
                 self.finish("failed", str(error))
                 return
@@ -202,10 +244,10 @@ class Session:
                 self.status = "braking"
                 self.braking_ticks = round(1. / self.control_period)
             else:
-                now = self.step_index*self.control_period
-                self.command = self.controller.preview(reference, now)
-                self.controller.commit(self.command, now)
+                self.command = motion_command(self.controller, self.motion, reference, now, self.control_period)
         applied_command = self.command.copy() if self.diagnostics is not None else None
+        if self.motion is not None:
+            self.motion.monitor.commanded += max(0., float(self.command[0])) * self.control_period
         self.plant.step(self.command, self.control_period)
         self.step_index += 1
         self.trace.append(self.plant.xyyaw.tolist())
@@ -218,6 +260,64 @@ class Session:
         if self.diagnostics is not None:
             self.diagnostics.tick(applied_command)
 
+def motion_command(controller, motion, reference, now, period):
+    """Keep reverse isolated from the general forward-only velocity controller."""
+    if motion is not None and motion.mode == "reverse":
+        if np.array_equal(reference, [0., 0.]):
+            controller.reset()
+            return np.zeros(2)
+        if motion.escape is None or motion.escape.stage != "reverse" or not np.array_equal(reference, [-.35, 0.]):
+            raise ValueError("invalid recovery command")
+        controller.reset()
+        return reference.copy()
+    if motion is not None and (motion.mode in ("stop", "settle", "replan", "blocked")
+                               or motion.depth_state in ("stop", "hold", "missing", "pivot")):
+        controller.reset()
+    command = controller.preview(reference, now)
+    if motion is not None and motion.speed:
+        if motion.mode == "cruise" and motion.depth_state != "slow":
+            command[0] = min(command[0], max(reference[0], controller.command[0] - period))
+        else:
+            command[0] = min(command[0], reference[0])
+    controller.commit(command, now)
+    return command
+
+
+def apply_options(config, args):
+    if args.active_recovery:
+        config["gsnav"].update(active_recovery=True, stuck_recovery=True, depth_guard=True)
+    if args.efficient_nav:
+        config["gsnav"].update(forward_when_aligned=True, adaptive_speed=True,
+            speed_cap=args.speed_cap, local_speed=True, depth_guard=True, stuck_recovery=True,
+            calibrate_odometry=True, precision_approach=True, center_passages=True,
+            sustain_cruise=True, direct_finish=True, smooth_finish=True)
+        config["gsnav"]["localization"]["position_process_sigma_per_sqrt_m"] = .15
+    if args.forward_when_aligned:
+        config["gsnav"]["forward_when_aligned"] = True
+    if args.robust_localization:
+        config["gsnav"]["localization"]["position_process_sigma_per_sqrt_m"] = .15
+    if args.sustain_cruise:
+        config["gsnav"]["sustain_cruise"] = True
+    if args.direct_finish:
+        config["gsnav"]["direct_finish"] = True
+    if args.center_passages:
+        config["gsnav"]["center_passages"] = True
+    if args.precision_approach:
+        config["gsnav"]["precision_approach"] = True
+    if args.calibrate_odometry:
+        config["gsnav"]["calibrate_odometry"] = True
+    if args.depth_guard:
+        config["gsnav"]["depth_guard"] = True
+    if args.local_speed:
+        config["gsnav"]["local_speed"] = True
+    if args.adaptive_speed or args.local_speed:
+        config["gsnav"]["adaptive_speed"] = True
+        config["gsnav"]["speed_cap"] = args.speed_cap
+        config["gsnav"]["early_cruise"] = not args.no_early_cruise
+    if args.stuck_recovery:
+        config["gsnav"]["stuck_recovery"] = True
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
@@ -229,6 +329,32 @@ def main(argv=None):
                         help="prefer checked forward actions when aligned with the route")
     parser.add_argument("--robust-localization", action="store_true",
                         help="increase EKF position process noise with odometry distance")
+    parser.add_argument("--adaptive-speed", action="store_true",
+                        help="enable tiered speed on clear straight sections")
+    parser.add_argument("--local-speed", action="store_true",
+                        help="use local route geometry and braking limits for adaptive speed")
+    parser.add_argument("--active-recovery", action="store_true",
+                        help="enable bounded backtracking and local detours in simulation")
+    parser.add_argument("--efficient-nav", action="store_true",
+                        help="enable calibrated local cruise, RGB-D guard and smooth final steering")
+    parser.add_argument("--sustain-cruise", action="store_true",
+                        help="require extra clearance to maintain cruise during EKF uncertainty spikes")
+    parser.add_argument("--direct-finish", action="store_true",
+                        help="steer toward a visible final goal under footprint and depth checks")
+    parser.add_argument("--center-passages", action="store_true",
+                        help="align with narrow passages using local speed and depth guard")
+    parser.add_argument("--precision-approach", action="store_true",
+                        help="use checked approach steps with depth guard and longer scale warmup")
+    parser.add_argument("--calibrate-odometry", action="store_true",
+                        help="learn forward odometry scale from accepted visual poses")
+    parser.add_argument("--depth-guard", action="store_true",
+                        help="limit or stop forward motion using live RGB-D along the route")
+    parser.add_argument("--no-early-cruise", action="store_true",
+                        help="restore the original straight-section speed gates for comparison")
+    parser.add_argument("--speed-cap", type=float, choices=(.5, .8, 1.), default=1.,
+                        help="adaptive forward limit in m/s (default 1.0)")
+    parser.add_argument("--stuck-recovery", action="store_true",
+                        help="stop, scan and replan after odometry detects stalled progress")
     parser.add_argument("--diagnostics", type=Path, help="write a new JSONL trace")
     parser.add_argument("--max-seconds", type=float, help="headless simulated time limit")
     parser.add_argument("--initial-pose", nargs=3, type=float, metavar=("X", "Y", "YAW"))
@@ -248,10 +374,7 @@ def main(argv=None):
            for values in (args.initial_pose, args.goal_xy)):
         parser.error("pose and goal coordinates must be finite")
     config = load_config(args.config)
-    if args.forward_when_aligned:
-        config["gsnav"]["forward_when_aligned"] = True
-    if args.robust_localization:
-        config["gsnav"]["localization"]["position_process_sigma_per_sqrt_m"] = .15
+    apply_options(config, args)
     if config["local_policy"]["backend"] != "temporal":
         parser.error("a temporal image-navigation checkpoint is required")
     if not args.headless:
@@ -314,7 +437,15 @@ def run(args, config, start, preset_goal, diagnostics=None):
         print(json.dumps(summary, ensure_ascii=False), flush=True)
         return 0 if status == "reached" else 1
     from .live_view import run
-    run(session, autostart=args.start)
+    def load_map(config_path):
+        selected = load_config(config_path)
+        apply_options(selected, args)
+        initial = INDOOR_START if config_path.resolve() == DEFAULT_CONFIG else None
+        return Session(selected, 0, seed=args.seed, start=initial)
+
+    run(session, autostart=args.start, load_map=load_map,
+        initial_map="原走廊" if args.config.resolve() == DEFAULT_CONFIG else "启动地图",
+        initial_config=args.config.resolve())
     return 0
 
 

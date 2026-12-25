@@ -25,8 +25,11 @@ class PoseTracker:
         self.position_process_sigma_per_sqrt_m = position_process_sigma_per_sqrt_m
         self.x=self.P=self.last_odometry=None
         self.epoch=None
+        self.forward_scale=1.
 
-    def reset(self):self.x=self.P=self.last_odometry=None
+    def reset(self):
+        self.x=self.P=self.last_odometry=None
+        self.forward_scale=1.
 
     def predict(self,T_odometry_base,epoch):
         odom=np.asarray(T_odometry_base,float)
@@ -35,7 +38,7 @@ class PoseTracker:
         if self.x is None:
             self.last_odometry=odom.copy();return None
         delta=inverse(self.last_odometry)@odom
-        dx,dy=delta[:2,3];yaw=self.x[2];c,s=math.cos(yaw),math.sin(yaw)
+        dx,dy=delta[:2,3];dx*=self.forward_scale;yaw=self.x[2];c,s=math.cos(yaw),math.sin(yaw)
         self.x[:2]+=[c*dx-s*dy,s*dx+c*dy]
         self.x[2]=float(wrap(yaw+math.atan2(delta[1,0],delta[0,0])))
         F=np.eye(3);F[0,2]=-s*dx-c*dy;F[1,2]=c*dx-s*dy
@@ -49,7 +52,12 @@ class PoseTracker:
         base=estimate.T_navigation_camera@inverse(self.T_base_camera)
         # Image matching may finish after newer odometry has arrived. Bring
         # its measured map pose forward; NEVER rewind the live odometry state.
-        base=base@inverse(T_odometry_base)@self.last_odometry
+        if self.forward_scale == 1.:
+            base=base@inverse(T_odometry_base)@self.last_odometry
+        else:
+            delta=inverse(T_odometry_base)@self.last_odometry
+            delta[0,3]*=self.forward_scale
+            base=base@delta
         return np.r_[base[:2,3],math.atan2(base[1,0],base[0,0])]
 
     @staticmethod

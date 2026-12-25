@@ -46,7 +46,24 @@ def summarize(events):
             prior_error_m_rad=residual(row["estimated_at_capture"], truth)
             if row["estimated_at_capture"] is not None else None,
             quality=row.get("quality")))
+    decisions = [row for row in events if row["event"] == "motion"]
+    transitions = []
+    for row in decisions:
+        if not transitions or transitions[-1]["mode"] != row["mode"]:
+            transitions.append(row)
+    depth_changes = []
+    for row in decisions:
+        if row.get("depth_state", "off") == "off":
+            continue
+        if not depth_changes or row["depth_state"] != depth_changes[-1]["depth_state"]:
+            depth_changes.append(row)
     return dict(
+        depth_transitions=depth_changes,
+        motion_transitions=transitions,
+        recovery_attempts=max((row["attempts"] for row in decisions), default=0),
+        resumed_motion=max((row.get("resumed", 0) for row in decisions), default=0),
+        boosted_s=period * sum(row["command"][0] > invocation["config"]["robot"]["maximum_speed"] + 1e-6
+                               for row in ticks),
         session=next((row for row in events if row["event"] == "session"), None),
         result=next((row for row in reversed(events) if row["event"] in ("result", "error")), None),
         initial_plan=next((row for row in events if row["event"] == "plan"), None),
@@ -130,20 +147,23 @@ def plot_timeline(events, summary, output):
                            for field in ("visual_error_m_rad", "prior_error_m_rad")
                            if row[field] is not None])
     peak_nis = max([12.] + [row["nis"] or 0. for row in visual])
-    image = Image.new("RGB", (1040, 465), "white")
+    motion = summary["motion_transitions"]
+    depth = summary["depth_transitions"]
+    height = 653 if depth else 610 if motion else 465
+    image = Image.new("RGB", (1040, height), "white")
     draw = ImageDraw.Draw(image)
     left, right = 72, 1014
 
     def x(time):
         return left + (right - left) * time / duration
 
-    def panel(top, bottom, maximum, title):
+    def panel(top, bottom, maximum, title, minimum=0.):
         draw.text((left, top-19), title, fill="#202935")
-        for value in np.linspace(0., maximum, 5):
-            y = bottom - (bottom-top)*value/maximum
+        for value in np.linspace(minimum, maximum, 5):
+            y = bottom - (bottom-top)*(value-minimum)/(maximum-minimum)
             draw.line((left, y, right, y), fill="#dee3e9")
             draw.text((12, y-6), f"{value:.2g}", fill="#202935")
-        return lambda value: bottom - (bottom-top)*value/maximum
+        return lambda value: bottom - (bottom-top)*(value-minimum)/(maximum-minimum)
 
     xy = panel(35, 155, peak_xy, "Position error (m) at image capture: blue EKF prediction, green vision")
     nis = panel(196, 316, peak_nis, "NIS at application: red rejected, green accepted, dashed gate 11.345")
@@ -175,6 +195,25 @@ def plot_timeline(events, summary, output):
                 draw.line((x(start), y, max(x(start)+1, x(end)), y), fill=color, width=6)
     for time in np.linspace(0, duration, 7):
         draw.text((x(time)-10, 435), f"{time:.1f}s", fill="#202935")
+    if motion:
+        speed = panel(496, 557, 1., "Forward command (m/s)   |   teal passage, blue cruise, red stop, purple scan, orange replan, green retry, black blocked, pink reverse, lime detour", -.4)
+        palette = dict(reverse="#e56db5", settle="#907767", detour="#7aa320", normal="#cfd7df", passage="#078e92", cruise="#0073d1", stop="#bc232e",
+                       scan="#8b45aa", replan="#dd7a15", retry="#21845b", blocked="#171717")
+        for row, end in zip(motion, motion[1:] + [{"time_s": duration}]):
+            draw.rectangle((x(row["time_s"]), 568, x(end["time_s"]), 581),
+                           fill=palette[row["mode"]])
+        if len(ticks) > 1:
+            draw.line([(x(row["time_s"]), speed(row["command"][0])) for row in ticks],
+                      fill="#123d5d", width=2)
+    if depth:
+        colors = dict(idle="#d7dde3", approach="#154523", clear="#b6debd", obstacle="#e9d784",
+                      slow="#ee952a", stop="#bc232e", hold="#9b80ad",
+                      pivot="#306ab0", missing="#171717")
+        draw.text((left, 596), "Depth: gray idle, green clear, dark green approach, yellow return, orange brake, red stop, purple hold, blue pivot, black missing",
+                  fill="#202935")
+        for row, end in zip(depth, depth[1:] + [{"time_s": duration}]):
+            draw.rectangle((x(row["time_s"]), 618, x(end["time_s"]), 632),
+                           fill=colors[row["depth_state"]])
     image.save(output)
 
 
