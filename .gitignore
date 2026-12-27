@@ -7,3 +7,9 @@ __pycache__/
 build/
 *.egg-info/
 runs/
+
+# Local environment settings and credentials.
+.env
+.env.*
+!.env.example
+.aws/

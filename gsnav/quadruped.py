@@ -44,6 +44,7 @@ class Go2Plant:
                           if self.model.geom(i).name.startswith("map_obstacle_")}
         self.start = np.asarray(start, dtype=float)
         self.controller = Go2VelocityController(self.model)
+        self.obstacle_contacts = None
 
     def initialise(self, start=None):
         if start is not None:
@@ -81,6 +82,8 @@ class Go2Plant:
 
     def step(self, command, duration):
         self.controller.set_command(*command)
+        if self.obstacle_contacts is not None:
+            self.obstacle_contacts.clear()
         self.remainder += duration
         dt = self.model.opt.timestep
         while self.remainder + 1e-10 >= dt:
@@ -91,6 +94,8 @@ class Go2Plant:
                 a, b = contact.geom1, contact.geom2
                 if a in self.obstacles or b in self.obstacles:
                     self.contact = True
+                    if self.obstacle_contacts is not None:
+                        self.obstacle_contacts.add((int(a), int(b)))
                 if (a == self.ground_id and b in self.feet) or (b == self.ground_id and a in self.feet):
                     self.foot_contacts += 1
             if self.data.xpos[self.base_id, 2] < .16 or self.data.xmat[self.base_id, 8] < .6:

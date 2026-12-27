@@ -39,15 +39,27 @@ class VisualGuide:
         self.map = navigation; self.planner = ExternalRoutePlanner(navigation)
         self.config = config; self.target = self.origin = None; self.heading = None
         self.serial = 0
+        self.route = None
+        self.on_refresh = None
 
-    def reset(self): self.target = self.origin = None; self.serial = 0
+    def reset(self): self.target = self.origin = self.route = None; self.serial = 0
 
     def update(self, current_xy, final_xy):
         p = np.asarray(current_xy)
         options = self.config['local_policy']
         if (self.target is not None and np.linalg.norm(p-self.origin) < options['subgoal_refresh_m']
                 and np.linalg.norm(p-self.target) > options['subgoal_radius_m']): return False
+        if self.on_refresh is not None:
+            triggers = []
+            if self.target is None:
+                triggers.append("initial")
+            else:
+                if np.linalg.norm(p-self.origin) >= options["subgoal_refresh_m"]:
+                    triggers.append("displacement")
+                if np.linalg.norm(p-self.target) <= options["subgoal_radius_m"]:
+                    triggers.append("subgoal_radius")
         route = self.planner.path(p, final_xy)
+        self.route = route
         target = along(route, options['lookahead_m'])
         start = route[0]
         if not (self.map.line_clear(start, target) or self.planner.footprint_line_clear(start, target)):
@@ -60,6 +72,8 @@ class VisualGuide:
         delta = target-p
         self.heading = math.atan2(delta[1], delta[0])
         self.serial += 1
+        if self.on_refresh is not None:
+            self.on_refresh(route, triggers)
         return True
 
 
