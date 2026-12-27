@@ -31,14 +31,19 @@ class PoseTracker:
         self.x=self.P=self.last_odometry=None
         self.forward_scale=1.
 
+    def odometry_delta(self, previous, current):
+        delta = inverse(previous) @ current
+        delta[0, 3] *= self.forward_scale
+        return delta
+
     def predict(self,T_odometry_base,epoch):
         odom=np.asarray(T_odometry_base,float)
         if self.epoch!=epoch:
             self.reset();self.epoch=epoch
         if self.x is None:
             self.last_odometry=odom.copy();return None
-        delta=inverse(self.last_odometry)@odom
-        dx,dy=delta[:2,3];dx*=self.forward_scale;yaw=self.x[2];c,s=math.cos(yaw),math.sin(yaw)
+        delta = self.odometry_delta(self.last_odometry, odom)
+        dx,dy=delta[:2,3];yaw=self.x[2];c,s=math.cos(yaw),math.sin(yaw)
         self.x[:2]+=[c*dx-s*dy,s*dx+c*dy]
         self.x[2]=float(wrap(yaw+math.atan2(delta[1,0],delta[0,0])))
         F=np.eye(3);F[0,2]=-s*dx-c*dy;F[1,2]=c*dx-s*dy
@@ -52,12 +57,7 @@ class PoseTracker:
         base=estimate.T_navigation_camera@inverse(self.T_base_camera)
         # Image matching may finish after newer odometry has arrived. Bring
         # its measured map pose forward; NEVER rewind the live odometry state.
-        if self.forward_scale == 1.:
-            base=base@inverse(T_odometry_base)@self.last_odometry
-        else:
-            delta=inverse(T_odometry_base)@self.last_odometry
-            delta[0,3]*=self.forward_scale
-            base=base@delta
+        base = base @ self.odometry_delta(T_odometry_base, self.last_odometry)
         return np.r_[base[:2,3],math.atan2(base[1,0],base[0,0])]
 
     @staticmethod
@@ -92,10 +92,13 @@ class PoseTracker:
 
 
 class ImageGoalNavigator:
-    def __init__(self,prepared,T_base_camera,robot,decision=None,*,position_process_sigma_per_sqrt_m=.03):
+    tracker_class = PoseTracker
+
+    def __init__(self,prepared,T_base_camera,robot,decision=None,*,position_process_sigma_per_sqrt_m=.03,
+                 navigation=None):
         self.database=VisualDatabase(str(prepared)+'/views')
-        self.map=NavigationMap.load(str(prepared)+'/navigation.npz')
-        self.tracker=PoseTracker(T_base_camera,
+        self.map = navigation if navigation is not None else NavigationMap.load(str(prepared)+'/navigation.npz')
+        self.tracker=self.tracker_class(T_base_camera,
             position_process_sigma_per_sqrt_m=position_process_sigma_per_sqrt_m)
         self.robot=robot
         self.decision=decision or {'backend':'static'}

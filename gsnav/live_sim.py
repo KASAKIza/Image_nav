@@ -1,5 +1,6 @@
 """Interactive Go2 image navigation with articulated MuJoCo physics."""
 import argparse
+from contextlib import nullcontext
 from copy import deepcopy
 import json
 import math
@@ -9,7 +10,7 @@ import signal
 import cv2
 import numpy as np
 
-from ..configuration import load_config
+from ..configuration import DEFAULT_CONFIG, load_config
 from ..control import make_controller
 from ..geometry import pose
 from ..goal import load_goal
@@ -19,24 +20,33 @@ from .quadruped import Go2Plant
 from .scene import Scene, perturb_image
 from .sim_sensors import FieldSensors
 
-ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_CONFIG = ROOT / "config/baseline.json"
 INDOOR_START = (-2.03043, 0.36527, 0.07290)
+PHOTO_SWITCHES = ("forward_when_aligned", "sustain_cruise", "direct_finish", "center_passages",
+                  "precision_approach", "calibrate_odometry", "depth_guard", "local_speed", "stuck_recovery")
 
 
 class Session:
     """The viewer drives this same loop used by the headless variant."""
 
-    def __init__(self, config, case, *, seed=None, start=None, preset_goal=False, diagnostics=None):
+    def __init__(self, config, case, *, seed=None, start=None, preset_goal=False, diagnostics=None,
+                 layout=None, reuse=None):
         self.config = deepcopy(config)
         self.diagnostics = diagnostics
         seed = config["gsnav"]["sampling"]["validation_seed"] if seed is None else seed
         self.seed = seed + case
-        self.scene = Scene(self.config)
-        task = self.scene.tasks(seed, case + 1)[case] if start is None or preset_goal else None
-        self.plant = Go2Plant(self.scene.map, task["start"] if start is None else start)
-        self.navigator = TemporalNavigator(self.config, self.scene.root, self.scene.renderer)
-        self.navigator.policy.seed = config["gsnav"]["inference"]["seed"] + self.seed
+        self.layout = layout
+        self.scene = Scene(self.config, layout=layout, reuse=reuse)
+        if layout is None:
+            task = self.scene.tasks(seed, case + 1)[case] if start is None or preset_goal else None
+            start = task["start"] if start is None else start
+            self.navigator = TemporalNavigator(self.config, self.scene.root, self.scene.renderer,
+                                               navigation=self.scene.map)
+            self.navigator.policy.seed = config["gsnav"]["inference"]["seed"] + self.seed
+        else:
+            from .layout_navigation import LayoutNavigator
+            task, start = layout.to_dict(), layout.start
+            self.navigator = LayoutNavigator(self.scene, layout)
+        self.plant = Go2Plant(self.scene.map, start)
         self.control_period = 1. / config["rates"]["control_hz"]
         self.sensor_interval = round(config["rates"]["control_hz"] / config["rates"]["sensor_hz"])
         self.sensors = FieldSensors(self.scene.K, config["gsnav"]["sim2real"], self.seed)
@@ -50,15 +60,59 @@ class Session:
         self.goal_K = None
         self.goal_marker = None
         self.reset()
-        if preset_goal:
+        if layout is not None:
+            self.layout_preview()
+        elif preset_goal:
             goal_camera = pose(*task["goal"], z=self.config["camera"]["body_height_m"]) @ self.scene.mount
             view = self.scene.renderer.render(goal_camera, self.scene.K, *self.scene.size)
             self.select_goal(perturb_image(view.rgb), self.scene.K, goal_camera[:2, 3])
 
+    def reconfigure(self, layout):
+        return Session(self.config, 0, seed=self.seed, layout=layout, reuse=self.scene)
+
+    def layout_preview(self):
+        self.goal_marker = np.asarray(self.layout.goal)
+        dx, dy = self.goal_marker - self.layout.start[:2]
+        view = self.scene.render([*self.goal_marker, math.atan2(dy, dx)])
+        self.goal_rgb, self.goal_K = view.rgb, view.K
+
+    def change_obstacles(self, layout):
+        """Replace static obstacles without restarting the robot or resetting the EKF."""
+        from .layout import poses_clear
+        if self.layout is None or self.status not in ("paused", "running") or self.braking_ticks:
+            raise ValueError("请在布局导航途中修改障碍物")
+        self.layout.check_update(layout)
+        scene = Scene(self.config, layout=layout, reuse=self.scene)
+        nav = self.navigator
+        # Reject a box placed on the physical robot. Route search only gets the estimate.
+        if not poses_clear(scene.map, [self.plant.xyyaw], nav.safety):
+            raise ValueError("新增障碍物与当前机身或安全区重叠")
+        plant = Go2Plant(scene.map, layout.start, previous=self.plant)
+        remaining = nav.route[nav.follower.progress:]
+        valid = scene.map.free[tuple(scene.map.cells(remaining).T)].all()
+        self.scene, self.plant, self.layout = scene, plant, layout
+        self.pending = None
+        self.capture()
+        nav.configure(scene, layout)
+        self.layout_preview()
+        event = dict(at_s=self.step_index*self.control_period, layout=layout.to_dict(),
+                     previous_path_clear=bool(valid), estimated_pose=nav.tracker.x.tolist(),
+                     plan=nav.proposal.metrics())
+        self.layout_changes.append(event)
+        if self.diagnostics is not None:
+            self.diagnostics.write("layout_change", **event)
+            self.diagnostics.plan("obstacle_change")
+        if nav.proposal.reason:
+            self.brake(nav.proposal.reason)
+        return self
+
     def reset(self):
         self.plant.initialise()
+        self.layout_changes = []
+        if self.layout is not None:
+            self.navigator.reset_plan()
         robot = self.config["robot"]
-        if self.config["gsnav"].get("adaptive_speed"):
+        if self.layout is None and self.config["gsnav"].get("adaptive_speed"):
             # Keep the learned policy's original action scale.
             limit = self.config["gsnav"].get("speed_cap", 1.)
             if limit not in (.5, .8, 1.):
@@ -73,12 +127,13 @@ class Session:
 
     def reset_navigation(self):
         self.calibration = None
-        if self.config["gsnav"].get("calibrate_odometry"):
+        if self.layout is None and self.config["gsnav"].get("calibrate_odometry"):
             from .odometry_scale import ForwardScale
             minimum = 6 if self.config["gsnav"].get("precision_approach") else 3
             self.calibration = ForwardScale(min_samples=minimum)
         self.motion = None
-        if any(self.config["gsnav"].get(key) for key in ("adaptive_speed", "stuck_recovery", "depth_guard")):
+        if self.layout is None and any(self.config["gsnav"].get(key)
+                                       for key in ("adaptive_speed", "stuck_recovery", "depth_guard")):
             from .motion import MotionSupervisor
             self.motion = MotionSupervisor(self.navigator, self.config)
         self.epoch += 1
@@ -113,9 +168,10 @@ class Session:
         self.select_goal(perturb_image(view.rgb), view.K, view.T_navigation_camera[:2, 3])
 
     def capture(self):
+        self.capture_step = self.step_index
         base = self.plant.transform
         K = self.sensors.K
-        view = self.scene.renderer.render(base @ self.scene.mount, K, *self.scene.size)
+        view = self.scene.composite(self.scene.renderer.render(base @ self.scene.mount, K, *self.scene.size))
         rgb, depth, valid, odometry = self.sensors.observe(
             view, base, self.plant.xyyaw, self.sensor_interval*self.control_period)
         self.frame = RGBDFrame(f"sim:{self.epoch}:{self.step_index}",
@@ -129,9 +185,17 @@ class Session:
 
     def begin(self):
         if self.status == "paused":
-            self.status, self.reason = "running", None
+            self.status = "braking" if self.braking_ticks else "running"
             return
         if self.status in ("running", "braking"):
+            return
+        if self.layout is not None:
+            if self.status != "ready":
+                self.reset()
+            self.navigator.begin()
+            self.status, self.reason = "running", None
+            if self.diagnostics is not None:
+                self.diagnostics.plan()
             return
         if self.plant.fallen:
             raise ValueError("机器狗已跌倒，请重置起点。")
@@ -192,11 +256,36 @@ class Session:
         self.stop()
         self.status, self.reason = status, reason
 
+    def brake(self, reason=None):
+        self.stop()
+        self.status, self.reason = "braking", reason
+        self.braking_ticks = round(1. / self.control_period)
+
+    def summary(self):
+        estimated, actual = self.goal_distances
+        status, reason = self.status, self.reason
+        if status == "reached" and actual > self.navigator.stopping_radius:
+            status, reason = "failed", "estimated_arrival_outside_goal"
+        result = dict(status=status, reason=reason, controller_status=self.status,
+                      elapsed_s=self.step_index*self.control_period,
+                      estimated_remaining_m=estimated, actual_remaining_m=actual, visual=self.visual_counts,
+                      contact=self.plant.contact, fallen=self.plant.fallen)
+        if self.layout is not None:
+            nav = self.navigator
+            result.update(nav.proposal.metrics(nav.selected), replans=nav.replans+len(self.layout_changes),
+                          safety_replans=nav.replans,
+                          layout_changes=self.layout_changes,
+                          layout=self.layout.to_dict(), boxes_xy=self.scene.boxes.tolist(),
+                          travelled_m=float(np.linalg.norm(np.diff(np.asarray(self.trace)[:, :2], axis=0),
+                                                           axis=1).sum()),
+                          arrival_radius_m=nav.stopping_radius)
+        return result
+
     def tick(self):
         if self.status not in ("running", "braking"):
             return
         if self.status == "running":
-            if self.step_index and self.step_index % self.sensor_interval == 0:
+            if self.step_index != self.capture_step and self.step_index % self.sensor_interval == 0:
                 self.capture()
             if self.step_index and self.step_index % self.visual_interval == 0:
                 prior = self.navigator.tracker.matrix() @ self.scene.mount
@@ -216,6 +305,7 @@ class Session:
                 self.apply_visual(frame, estimate)
                 self.pending = None
             try:
+                previous_route = self.navigator.route
                 reference = self.navigator.reference(applied_command=self.command)
                 now = self.step_index*self.control_period
                 fresh = self.motion is not None and self.motion.frame_id != self.frame.frame_id
@@ -236,13 +326,16 @@ class Session:
                             depth_state=self.motion.depth_state,
                             commanded_m=self.motion.monitor.distance,
                             odometry_m=self.motion.monitor.displacement)
+                if self.diagnostics is not None and self.navigator.route is not previous_route:
+                    self.diagnostics.plan()
             except ValueError as error:
-                self.finish("failed", str(error))
+                if self.layout is None:
+                    self.finish("failed", str(error))
+                else:
+                    self.brake(str(error))
                 return
             if self.navigator.follower.completed:
-                self.stop()
-                self.status = "braking"
-                self.braking_ticks = round(1. / self.control_period)
+                self.brake()
             else:
                 self.command = motion_command(self.controller, self.motion, reference, now, self.control_period)
         applied_command = self.command.copy() if self.diagnostics is not None else None
@@ -253,12 +346,17 @@ class Session:
         self.trace.append(self.plant.xyyaw.tolist())
         if self.plant.fallen:
             self.finish("failed", "机器狗跌倒")
+        elif self.layout is not None and self.plant.contact:
+            self.finish("failed", "obstacle_contact")
         elif self.status == "braking":
             self.braking_ticks -= 1
             if self.braking_ticks <= 0:
-                self.finish("reached")
+                if self.layout and not self.reason and self.goal_distances[1] > self.navigator.stopping_radius:
+                    self.reason = "estimated_arrival_outside_goal"
+                self.finish("failed" if self.reason else "reached", self.reason)
         if self.diagnostics is not None:
             self.diagnostics.tick(applied_command)
+
 
 def motion_command(controller, motion, reference, now, period):
     """Keep reverse isolated from the general forward-only velocity controller."""
@@ -292,30 +390,15 @@ def apply_options(config, args):
             calibrate_odometry=True, precision_approach=True, center_passages=True,
             sustain_cruise=True, direct_finish=True, smooth_finish=True)
         config["gsnav"]["localization"]["position_process_sigma_per_sqrt_m"] = .15
-    if args.forward_when_aligned:
-        config["gsnav"]["forward_when_aligned"] = True
+    for key in PHOTO_SWITCHES:
+        if getattr(args, key):
+            config["gsnav"][key] = True
     if args.robust_localization:
         config["gsnav"]["localization"]["position_process_sigma_per_sqrt_m"] = .15
-    if args.sustain_cruise:
-        config["gsnav"]["sustain_cruise"] = True
-    if args.direct_finish:
-        config["gsnav"]["direct_finish"] = True
-    if args.center_passages:
-        config["gsnav"]["center_passages"] = True
-    if args.precision_approach:
-        config["gsnav"]["precision_approach"] = True
-    if args.calibrate_odometry:
-        config["gsnav"]["calibrate_odometry"] = True
-    if args.depth_guard:
-        config["gsnav"]["depth_guard"] = True
-    if args.local_speed:
-        config["gsnav"]["local_speed"] = True
     if args.adaptive_speed or args.local_speed:
         config["gsnav"]["adaptive_speed"] = True
         config["gsnav"]["speed_cap"] = args.speed_cap
         config["gsnav"]["early_cruise"] = not args.no_early_cruise
-    if args.stuck_recovery:
-        config["gsnav"]["stuck_recovery"] = True
 
 
 def main(argv=None):
@@ -359,10 +442,41 @@ def main(argv=None):
     parser.add_argument("--max-seconds", type=float, help="headless simulated time limit")
     parser.add_argument("--initial-pose", nargs=3, type=float, metavar=("X", "Y", "YAW"))
     targets = parser.add_mutually_exclusive_group()
+    targets.add_argument("--layout", type=Path, help="JSON start, exact body target and obstacle boxes")
+    parser.add_argument("--route", type=int, choices=(1, 2, 3),
+                        help="execute a numbered layout candidate (default: lowest score)")
+    parser.add_argument("--change-at", nargs=2, metavar=("SECONDS", "LAYOUT"),
+                        help="replace boxes during a headless run, preserving robot state")
+    parser.add_argument("--record", type=Path, help="save a headless layout run to a new .avi file")
     targets.add_argument("--goal-xy", nargs=2, type=float, metavar=("X", "Y"),
                          help="synthesize the goal photo as with a GUI map click")
     targets.add_argument("--goal", type=Path, help="goal photo, optionally with a .camera.json sidecar")
     args = parser.parse_args(argv)
+    if args.route is not None and args.layout is None:
+        parser.error("--route requires --layout")
+    if (args.change_at or args.record) and (not args.layout or not args.headless):
+        parser.error("--change-at and --record require --layout --headless")
+    if args.record and (args.record.suffix.lower() != ".avi" or args.record.exists()):
+        parser.error("--record requires a new .avi path")
+    if args.layout is not None:
+        if args.initial_pose is not None or args.case:
+            parser.error("--layout already specifies the start and goal")
+        switches = PHOTO_SWITCHES + ("efficient_nav", "active_recovery", "adaptive_speed",
+                                     "robust_localization", "no_early_cruise")
+        if args.speed_cap != 1. or any(getattr(args, key) for key in switches):
+            parser.error("photo-navigation tuning flags do not apply to --layout")
+        from .layout import Layout
+        try:
+            args.layout = Layout.load(args.layout)
+            if args.change_at:
+                when, path = args.change_at
+                when = float(when)
+                if not math.isfinite(when) or not 0 < when < (args.max_seconds or 90.):
+                    raise ValueError("change time must be positive and before the time limit")
+                args.change_at = when, Layout.load(path)
+                args.layout.check_update(args.change_at[1])
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
     if args.case < 0:
         parser.error("case must be nonnegative")
     if args.max_seconds is not None and (not args.headless or not math.isfinite(args.max_seconds)
@@ -385,27 +499,74 @@ def main(argv=None):
     # and the desktop graphics loop.
     cv2.setNumThreads(1)
     print("正在加载 Unitree Go2、3DGS 场景和导航权重…", flush=True)
-    preset_goal = args.goal is None and args.goal_xy is None and (args.headless or args.start)
-    start = args.initial_pose
+    preset_goal = args.layout is None and args.goal is None and args.goal_xy is None and (args.headless or args.start)
+    start = args.layout.start if args.layout is not None else args.initial_pose
     if start is None and not args.headless and not args.start and args.case == 0 and args.config.resolve() == DEFAULT_CONFIG:
         start = INDOOR_START
-    if args.diagnostics is None:
-        return run(args, config, start, preset_goal)
     from .diagnostics import Trace
-    with args.diagnostics.open("x", encoding="utf-8", buffering=1) as stream:
-        trace = Trace(stream)
-        trace.write("invocation", config=config, goal_file=args.goal, goal_xy=args.goal_xy,
-                    max_seconds=args.max_seconds, case=args.case, seed=args.seed, initial_pose=start)
+    if args.diagnostics:
+        if args.diagnostics.exists() or args.diagnostics == args.record:
+            parser.error("--diagnostics requires a new, separate file")
+        args.diagnostics.parent.mkdir(parents=True, exist_ok=True)
+    output = args.diagnostics.open("x", encoding="utf-8", buffering=1) if args.diagnostics else nullcontext()
+    with output as stream:
+        trace = Trace(stream) if stream else None
+        if trace:
+            trace.write("invocation", config=config, goal_file=args.goal, goal_xy=args.goal_xy,
+                        layout=args.layout.to_dict() if args.layout is not None else None,
+                        max_seconds=args.max_seconds, case=args.case, seed=args.seed, initial_pose=start)
         try:
             return run(args, config, start, preset_goal, trace)
         except Exception as error:
-            trace.write("error", error_type=type(error).__name__, reason=str(error))
+            if trace:
+                trace.write("error", error_type=type(error).__name__, reason=str(error))
+            if args.layout and isinstance(error, (ValueError, OSError)):
+                parser.error(str(error))
             raise
+
+
+def drive(session, max_seconds, *, record=None, change_at=None):
+    """Run the GUI's control loop, optionally with a timed obstacle edit."""
+    recording = nullcontext()
+    if record and session.navigator.proposal.routes:
+        from .recording import Recorder
+        record.parent.mkdir(parents=True, exist_ok=True)
+        recording = Recorder(session, record)
+    with recording as movie:
+        try:
+            session.begin()
+            while session.status in ("running", "braking"):
+                now = session.step_index * session.control_period
+                if max_seconds is not None and now >= max_seconds:
+                    session.finish("failed", "time_limit")
+                    break
+                if change_at and now >= change_at[0] and session.status == "running":
+                    session.change_obstacles(change_at[1])
+                    change_at = None
+                    if session.status == "failed":
+                        break
+                if movie:
+                    movie.capture(session)
+                session.tick()
+        except ValueError as error:
+            session.finish("failed", str(error))
+        if change_at and session.status == "reached":
+            session.finish("failed", "goal_reached_before_scheduled_change")
+        summary = session.summary()
+        if movie:
+            movie.capture(session, summary)
+    if session.diagnostics is not None:
+        session.diagnostics.write("result", **summary)
+    return summary
 
 
 def run(args, config, start, preset_goal, diagnostics=None):
     session = Session(config, args.case, seed=args.seed, start=start, preset_goal=preset_goal,
-                      diagnostics=diagnostics)
+                      diagnostics=diagnostics, layout=args.layout)
+    if args.route is not None:
+        if args.route > len(session.navigator.proposal.routes):
+            raise ValueError(f"route {args.route} unavailable for this layout")
+        session.navigator.selected = args.route - 1
     if args.goal_xy is not None:
         session.select_point(args.goal_xy)
     if args.goal:
@@ -414,28 +575,10 @@ def run(args, config, start, preset_goal, diagnostics=None):
     if diagnostics is not None:
         diagnostics.goal()
     if args.headless:
-        try:
-            session.begin()
-            while session.status in ("running", "braking"):
-                if args.max_seconds is not None and session.step_index * session.control_period >= args.max_seconds:
-                    session.finish("failed", "time_limit")
-                    break
-                session.tick()
-        except ValueError as error:
-            session.finish("failed",str(error))
-        estimated, actual = session.goal_distances
-        status = session.status
-        reason = session.reason
-        if status == "reached" and actual > session.navigator.stopping_radius:
-            status, reason = "failed", "estimated_arrival_outside_goal"
-        summary = dict(status=status, reason=reason, controller_status=session.status,
-            elapsed_s=session.step_index*session.control_period,
-            estimated_remaining_m=estimated, actual_remaining_m=actual, visual=session.visual_counts,
-            contact=session.plant.contact, fallen=session.plant.fallen)
-        if diagnostics is not None:
-            diagnostics.write("result", **summary)
+        limit = args.max_seconds or (90. if args.layout is not None else None)
+        summary = drive(session, limit, record=args.record, change_at=args.change_at)
         print(json.dumps(summary, ensure_ascii=False), flush=True)
-        return 0 if status == "reached" else 1
+        return 0 if summary["status"] == "reached" else 1
     from .live_view import run
     def load_map(config_path):
         selected = load_config(config_path)

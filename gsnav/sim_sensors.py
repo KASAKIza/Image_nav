@@ -6,6 +6,9 @@ from ..geometry import inverse, pose, wrap
 
 
 class FieldSensors:
+    FORWARD_GAIN = .86
+    YAW_BIAS_RAD_PER_M = np.deg2rad(1.)
+
     def __init__(self, K, profile, seed):
         self.K = np.array(K, dtype=float)
         # The deployed D435i stream reports a one-pixel crop offset.
@@ -28,8 +31,8 @@ class FieldSensors:
         # recordings have no independent ground-truth pose.
         noise = self.rng.normal(0., [self.profile["odometry_noise_xy_m"]]*2
                                 + [self.profile["odometry_noise_yaw_rad"]])
-        self.odometry = self.odometry @ pose(.86*dx+noise[0], dy+noise[1],
-                                            yaw+np.deg2rad(1.)*distance+noise[2], z=0.)
+        self.odometry = self.odometry @ pose(self.FORWARD_GAIN*dx+noise[0], dy+noise[1],
+                                            yaw+self.YAW_BIAS_RAD_PER_M*distance+noise[2], z=0.)
         self.previous = np.asarray(body_xyyaw).copy()
         odometry = self.odometry @ inverse(pose(*body_xyyaw, z=0.)) @ base
 

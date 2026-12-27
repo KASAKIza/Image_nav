@@ -1,5 +1,6 @@
 """Immutable Gaussian scene, reproducible task sampler and sensor randomization."""
 import hashlib
+from functools import cached_property
 from io import BytesIO
 import json
 import numpy as np
@@ -22,22 +23,44 @@ def perturb_image(rgb):
 
 
 class Scene:
-    def __init__(self, config):
+    def __init__(self, config, *, layout=None, reuse=None):
         self.config = config
-        self.root, self.manifest, frame = load_prepared(config['prepared'])
-        verify_prepared(config, self.manifest)
-        self.map = NavigationMap.load(self.root/'navigation.npz')
-        self.renderer = GaussianRenderer(GaussianMap(config['map']['ply']), frame)
+        if reuse is None:
+            self.root, self.manifest, frame = load_prepared(config['prepared'])
+            verify_prepared(config, self.manifest)
+            self.base_map = NavigationMap.load(self.root/'navigation.npz')
+            self.renderer = GaussianRenderer(GaussianMap(config['map']['ply']), frame)
+        else:
+            # A GUI edit keeps the scan, never the previous obstacles or route cache.
+            if config['prepared'] != reuse.config['prepared']:
+                raise ValueError("cannot share a renderer across maps")
+            self.root, self.manifest = reuse.root, reuse.manifest
+            self.base_map, self.renderer = reuse.base_map, reuse.renderer
+        self.map, self.boxes = self.base_map, np.empty((0, 2, 2))
+        if layout is not None:
+            self.map, self.boxes = layout.apply(self.base_map, config['gsnav']['safety'])
         self.mount, self.K = rig(config), intrinsics(config)
         self.size = (config['camera']['width'], config['camera']['height'])
-        self.planner = ExternalRoutePlanner(self.map)
+
+    @cached_property
+    def planner(self):
+        return ExternalRoutePlanner(self.map)
+
+    @cached_property
+    def cells(self):
         components, _ = label(self.map.free)
         sizes = np.bincount(components.ravel()); sizes[0] = 0
-        self.cells = np.argwhere(components == sizes.argmax())
+        return np.argwhere(components == sizes.argmax())
+
+    def composite(self, view):
+        if not len(self.boxes):
+            return view
+        from .box_render import composite_boxes
+        return composite_boxes(view, self.boxes)
 
     def render(self, body_xyyaw):
-        return self.renderer.render(pose(*body_xyyaw, z=self.config['camera']['body_height_m'])@self.mount,
-                                    self.K, *self.size)
+        camera = pose(*body_xyyaw, z=self.config['camera']['body_height_m']) @ self.mount
+        return self.composite(self.renderer.render(camera, self.K, *self.size))
 
     def tasks(self, seed, count):
         rng = np.random.default_rng(seed); options = self.config['gsnav']['sampling']

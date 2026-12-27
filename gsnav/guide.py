@@ -1,5 +1,6 @@
 """External-map visual guidance for data collection and simulation."""
 import math
+from functools import cached_property
 import numpy as np
 from ..geometry import pose
 from ..visual_route import ExternalRoutePlanner
@@ -36,11 +37,15 @@ def rank_actions(pose_xyyaw, target, velocities, probabilities, *, horizon_s, we
 
 class VisualGuide:
     def __init__(self, navigation, config):
-        self.map = navigation; self.planner = ExternalRoutePlanner(navigation)
+        self.map = navigation
         self.config = config; self.target = self.origin = None; self.heading = None
         self.serial = 0
         self.route = None
         self.on_refresh = None
+
+    @cached_property
+    def planner(self):
+        return ExternalRoutePlanner(self.map)
 
     def reset(self): self.target = self.origin = self.route = None; self.serial = 0
 

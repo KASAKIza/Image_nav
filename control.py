@@ -12,14 +12,17 @@ def make_controller(config):
 
 
 class RouteFollower:
-    def __init__(self,route,*,maximum_speed=.35,maximum_turn=1.,goal_radius_m=.35,lookahead_m=.55):
+    def __init__(self,route,*,maximum_speed=.35,maximum_turn=1.,goal_radius_m=.35,lookahead_m=.55,
+                 pivot_threshold=.7):
         self.route=np.asarray(route,float)
-        if self.route.ndim!=2 or self.route.shape[1]!=2 or len(self.route)<2:
+        if self.route.ndim!=2 or self.route.shape[1]!=2 or len(self.route)<2 or not np.isfinite(self.route).all():
             raise ValueError('route must have at least two finite XY points')
         self.maximum_speed,self.maximum_turn=maximum_speed,maximum_turn
         self.radius,self.lookahead=goal_radius_m,lookahead_m
         self.progress=0
         self.completed=False
+        self.pivot_threshold = pivot_threshold
+        self.target = self.route[0]
 
     def reference(self,xyyaw):
         p=np.asarray(xyyaw[:2]);yaw=float(xyyaw[2])
@@ -27,7 +30,7 @@ class RouteFollower:
             self.completed=True;return np.zeros(2)
         while self.progress<len(self.route)-2:
             a,b=self.route[self.progress:self.progress+2]
-            if (p-b)@(b-a)>=0 or np.linalg.norm(p-b)<.2:self.progress+=1
+            if (p-b)@(b-a)>=0 or np.linalg.norm(p-b)<min(.2, np.linalg.norm(b-a)*.5):self.progress+=1
             else:break
         a,b=self.route[self.progress:self.progress+2]
         delta=b-a;length=np.linalg.norm(delta)
@@ -40,10 +43,11 @@ class RouteFollower:
                 target+=to_end*remaining/max(distance,1e-9);break
             remaining-=distance;target=self.route[index+1].copy();index+=1
             if index==len(self.route)-1:break
+        self.target = target
         direction=target-p
         error=float(wrap(math.atan2(direction[1],direction[0])-yaw))
         w=float(np.clip(1.6*error,-self.maximum_turn,self.maximum_turn))
         # Turn on the spot before a large heading change. Sign is the shortest
         # signed angular distance; no final heading or forced full rotation.
-        v=0. if abs(error)>.7 else self.maximum_speed
+        v=0. if abs(error)>self.pivot_threshold else self.maximum_speed
         return np.array([v,w])

@@ -81,6 +81,13 @@ def summarize(events):
 def plot(events, output):
     invocation = next(row for row in events if row["event"] == "invocation")
     grid = NavigationMap.load(Path(invocation["config"]["prepared"]) / "navigation.npz")
+    boxes = []
+    layout_data = next((row["layout"] for row in reversed(events) if row["event"] == "layout_change"),
+                       invocation.get("layout"))
+    if layout_data:
+        from .layout import Layout
+        layout = Layout(**layout_data)
+        grid, boxes = layout.apply(grid, invocation["config"]["gsnav"]["safety"])
     pixels = np.full((*grid.free.shape, 3), (32, 41, 53), np.uint8)
     pixels[grid.floor] = (118, 129, 142)
     pixels[grid.free] = (215, 224, 222)
@@ -89,7 +96,7 @@ def plot(events, output):
     scale = max(2, round(1100 / width))
     chart = Image.fromarray(pixels.transpose(1, 0, 2)[::-1]).resize(
         (width * scale, height * scale), Image.Resampling.NEAREST)
-    canvas = Image.new("RGB", (max(chart.width, 760), chart.height + 60), "white")
+    canvas = Image.new("RGB", (max(chart.width, 840), chart.height + 60), "white")
     canvas.paste(chart, (0, 0))
     draw = ImageDraw.Draw(canvas)
 
@@ -108,8 +115,11 @@ def plot(events, output):
     colors = dict(plan="#f18b20", true="#0073d1", estimated="#a137a0",
                   subgoal="#08723e", contact="#f32344")
     ticks = [row for row in events if row["event"] == "tick"]
-    plan = next((row for row in events if row["event"] == "plan"), None)
-    if plan is not None:
+    if len(boxes):
+        colors["box"] = "#de6126"
+        for low, high in boxes:
+            draw.rectangle([pixel([low[0], high[1]]), pixel([high[0], low[1]])], fill=colors["box"])
+    for plan in (row for row in events if row["event"] == "plan"):
         track(plan["route"], colors["plan"], 4)
     track([row["estimated"] for row in ticks if row["estimated"] is not None], colors["estimated"], 3)
     track([row["true"] for row in ticks], colors["true"], 3)

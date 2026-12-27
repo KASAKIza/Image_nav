@@ -96,6 +96,9 @@ class FaultRecorder:
                     history=list(self.history) if self.epoch == s.epoch else [])
         if nav.subgoal_rgb is not None:
             info.update(subgoal_xy=nav.guide.target, subgoal_yaw=nav.guide.heading)
+        if getattr(s, "layout", None) is not None:
+            info.update(layout=s.layout.to_dict(), boxes_xy=s.scene.boxes, layout_changes=s.layout_changes,
+                        plan=nav.proposal.metrics(nav.selected), replans=nav.replans)
         metadata = json.dumps(info, default=json_value, ensure_ascii=False, allow_nan=False)
         folder = root / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         folder.mkdir(parents=True)

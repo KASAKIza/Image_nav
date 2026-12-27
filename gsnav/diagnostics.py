@@ -55,7 +55,8 @@ class Trace:
         self.motion = deque(maxlen=self.window_ticks)
         self.pending = None
         self.write("session", case=case, task=task, initial_pose=session.plant.start,
-                   task_seed=seed, sensor_seed=session.seed, policy_seed=session.navigator.policy.seed,
+                   task_seed=seed, sensor_seed=session.seed,
+                   policy_seed=None if session.layout is not None else session.navigator.policy.seed,
                    python=platform.python_version(), torch=torch.__version__, cuda=torch.version.cuda,
                    mujoco=mujoco.__version__, opencv=cv2.__version__, gpu=torch.cuda.get_device_name(),
                    stall_window_s=2., stall_command_m=.30, stall_displacement_m=.10)
@@ -63,7 +64,8 @@ class Trace:
     def goal(self):
         session = self.session
         image = session.goal_rgb
-        self.write("goal", true_camera_xy=session.goal_marker, K=session.goal_K,
+        target = "true_camera_xy" if session.layout is None else "body_goal_xy"
+        self.write("goal", **{target: session.goal_marker}, K=session.goal_K,
                    rgb_sha256=None if image is None else hashlib.sha256(image.tobytes()).hexdigest())
 
     def capture(self):
@@ -121,9 +123,15 @@ class Trace:
                    serial=nav.guide.serial, route=route, target=nav.guide.target,
                    heading_rad=nav.guide.heading, estimated=nav.tracker.x)
 
-    def plan(self):
+    def plan(self, trigger=None):
         nav = self.session.navigator
         if nav.route is not None:
+            if self.session.layout is not None:
+                self.write("plan", route=nav.route, goal_xy=nav.goal.navigation_position_xy,
+                           trigger=trigger or ("safety" if nav.replans else "layout"),
+                           paths=[r.points for r in nav.proposal.routes],
+                           **nav.proposal.metrics(nav.selected))
+                return
             self.write("plan", route=nav.route, goal_xy=nav.goal.navigation_position_xy,
                        image_xy=nav.goal.image_position_xy, goal_quality=quality(nav.goal.localization))
 
@@ -144,6 +152,6 @@ class Trace:
                    fallen=plant.fallen, status=session.status, reason=session.reason,
                    estimated_remaining_m=remaining[0], actual_remaining_m=remaining[1],
                    subgoal_serial=guide.serial, subgoal_xy=guide.target, subgoal_yaw=guide.heading,
-                   preferred_forward=self.session.navigator.preferred_forward,
-                   aligning_to_path=self.session.navigator.aligning_to_path,
+                   preferred_forward=getattr(self.session.navigator, "preferred_forward", False),
+                   aligning_to_path=getattr(self.session.navigator, "aligning_to_path", False),
                    window_displacement_m=displacement, window_commanded_m=commanded, stalled=stalled)

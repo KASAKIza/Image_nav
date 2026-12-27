@@ -63,6 +63,9 @@ class VisualDatabase:
         self._cache.move_to_end(index)
         return self._cache[index]
 
+    def localize_frame(self, frame, *, prior=None):
+        return self.localize(frame.rgb, frame.K, prior=prior, candidates=20 if prior is not None else None)
+
     def localize(self,rgb,K,*,prior=None,candidates=None):
         started=time.perf_counter()
         # A query must not depend on how many previous queries happened to

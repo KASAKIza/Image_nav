@@ -9,6 +9,7 @@ from ..rendering import GaussianRenderer, HeightSlice
 class SceneView:
     def __init__(self, session, width=640, height=416):
         self.plant = session.plant
+        self.scene = session.scene
         self.scan = session.scene.renderer
         self.scan_path = session.config["map"]["ply"]
         self.cutaway = None
@@ -16,6 +17,9 @@ class SceneView:
         self.renderer = mujoco.Renderer(self.plant.model, width=width, height=height)
         self.camera = mujoco.MjvCamera()
         self.camera.distance, self.camera.azimuth, self.camera.elevation = 3.8, 135, -60
+        if session.layout is not None:
+            self.camera.azimuth = 72 + np.degrees(session.layout.start[2])
+            self.camera.elevation = -64
         self.options = mujoco.MjvOption()
         # Group 2 is the visual mesh in the Go2 MJCF. Hide all physics geoms
         # from this camera without touching their simulation state.
@@ -43,7 +47,7 @@ class SceneView:
         intrinsics = np.array([[focal, 0., self.width / 2],
                                [0., focal, self.height * camera.frustum_top / vertical],
                                [0., 0., 1.]])
-        background = scan.render(camera_pose, intrinsics, self.width, self.height)
+        background = self.scene.composite(scan.render(camera_pose, intrinsics, self.width, self.height))
 
         robot = self.renderer.render()
         self.renderer.enable_depth_rendering()
@@ -62,3 +66,12 @@ class SceneView:
 
     def close(self):
         self.renderer.close()
+
+    def replace(self, session):
+        # Creating the new OSMesa context before closing this one corrupts
+        # its colour and depth buffers. The cutaway belongs to the static scan.
+        self.close()
+        view = SceneView(session, self.width, self.height)
+        if view.scan is self.scan:
+            view.cutaway = self.cutaway
+        return view

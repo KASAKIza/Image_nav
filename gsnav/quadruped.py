@@ -6,13 +6,14 @@ import mujoco
 import numpy as np
 
 from ..navigation_map import merged_rectangles
+from .layout import BOX_HEIGHT
 from .locomotion import GO2_ASSETS, Go2VelocityController
 
 
 class Go2Plant:
     """Compile the Go2 model with the navigation map's collision geometry."""
 
-    def __init__(self, navigation, start):
+    def __init__(self, navigation, start, *, previous=None):
         xml = ET.parse(GO2_ASSETS / "go2.xml").getroot()
         xml.set("model", "Go2 image navigation")
         xml.find("compiler").set("meshdir", str(GO2_ASSETS / "assets"))
@@ -33,7 +34,7 @@ class Go2Plant:
         for i, (x0, x1, y0, y1) in enumerate(merged_rectangles(navigation.obstacles)):
             x, y = navigation.origin + np.array([x0+x1, y0+y1]) * cell / 2
             ET.SubElement(world, "geom", name=f"map_obstacle_{i}", type="box",
-                          pos=f"{x} {y} .4", size=f"{(x1-x0)*cell/2} {(y1-y0)*cell/2} .4",
+                          pos=f"{x} {y} {BOX_HEIGHT/2}", size=f"{(x1-x0)*cell/2} {(y1-y0)*cell/2} {BOX_HEIGHT/2}",
                           rgba=".55 .62 .68 .36")
         self.model = mujoco.MjModel.from_xml_string(ET.tostring(xml, encoding="unicode"))
         self.data = mujoco.MjData(self.model)
@@ -43,8 +44,22 @@ class Go2Plant:
         self.obstacles = {i for i in range(self.model.ngeom)
                           if self.model.geom(i).name.startswith("map_obstacle_")}
         self.start = np.asarray(start, dtype=float)
-        self.controller = Go2VelocityController(self.model)
+        self.controller = Go2VelocityController(self.model) if previous is None else previous.controller
         self.obstacle_contacts = None
+        if previous is not None:
+            # Only static world geoms changed. Preserve the floating base, all
+            # joints, velocities, solver state, gait policy and simulation clock.
+            spec = mujoco.mjtState.mjSTATE_INTEGRATION
+            state = np.empty(mujoco.mj_stateSize(previous.model, spec))
+            if mujoco.mj_stateSize(self.model, spec) != state.size:
+                raise ValueError("incompatible robot state after map edit")
+            mujoco.mj_getState(previous.model, previous.data, state, spec)
+            mujoco.mj_setState(self.model, self.data, state, spec)
+            mujoco.mj_forward(self.model, self.data)
+            self.remainder, self.foot_contacts = previous.remainder, previous.foot_contacts
+            self.contact, self.fallen = previous.contact, previous.fallen
+            if previous.obstacle_contacts is not None:
+                self.obstacle_contacts = set()
 
     def initialise(self, start=None):
         if start is not None:

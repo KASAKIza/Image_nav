@@ -11,11 +11,12 @@ from .selection import choose
 
 
 class TemporalNavigator(ImageGoalNavigator):
-    def __init__(self, config, scene_root, renderer):
+    def __init__(self, config, scene_root, renderer, *, navigation=None):
         from ..configuration import rig, intrinsics
         localization = config['gsnav'].get('localization', {})
         super().__init__(scene_root, rig(config), config['robot'], {'backend': 'static'},
-            position_process_sigma_per_sqrt_m=localization.get('position_process_sigma_per_sqrt_m', .03))
+            position_process_sigma_per_sqrt_m=localization.get('position_process_sigma_per_sqrt_m', .03),
+            navigation=navigation)
         self.config = config; self.renderer = renderer; self.K = intrinsics(config)
         if localization.get('gaussian_atlas',False):
             from .atlas import GaussianAtlas,HybridDatabase

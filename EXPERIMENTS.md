@@ -2,6 +2,53 @@
 
 每次运行记录基线提交、实际参数与失败信息。对照实验使用相同场景、用例及随机种子，并标明单次结果或多次统计。
 
+## 布局与绕障验收
+
+2026-12-27，在同步版本 `d48df61` 上新增[可编辑布局与多候选规划](docs/layouts.md)。测试环境为 RTX 4060 Laptop GPU、Python 3.10.12、PyTorch 2.7.1+cu128、MuJoCo 3.3.7、gsplat 1.4.0。布局任务给定起点姿态和机身目标，使用校准后的里程计与视觉 EKF。下方历史实验给定目标照片，分开统计。
+
+### 静态布局
+
+每行独立求解三次，种子 9101、9102、9103。每次分别从相同初始状态执行三条候选。三条都经过完整机身、转向和移动检查。90 s 内制动结束，机身中心真实末距不超过 0.22 m、无障碍接触且未跌倒，才计为到达。54 次执行均到达，平均末距 0.0983 m，最大 0.1687 m。逐帧检查 39,954 个控制周期，障碍接触与跌倒均为零。独立的 `corridor_wall` 三次均判定不连通，行程为零，不计入到达率。
+
+| 布局 | 原版单路长度 m | 推荐长度 m | 推荐中心间距 m | 三候选规划 ms | 平均执行 s | 平均末距 cm | 到达 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 原走廊无箱 | 6.290 | 6.041 | 0.934 | 26.9 | 19.5 | 11.03 | 9/9 |
+| 原走廊单箱 | 6.456 | 6.204 | 0.400 | 51.4 | 19.9 | 9.24 | 9/9 |
+| 原走廊双箱 | 6.911 | 6.508 | 0.391 | 32.4 | 20.5 | 9.90 | 9/9 |
+| 曹西501 过道 | 5.127 | 4.907 | 0.403 | 54.1 | 32.9 | 9.57 | 9/9 |
+| 中庭11 单箱 | 5.370 | 5.227 | 0.750 | 81.2 | 19.4 | 8.25 | 9/9 |
+| 走廊11 双箱 | 11.926 | 11.341 | 0.403 | 156.6 | 35.9 | 11.00 | 9/9 |
+
+原走廊各布局只改障碍，原直线在无箱时可走，加箱或墙后受阻。原版对照使用相同布局的 `ExternalRoutePlanner.path`，只比较规划，未给它套用新跟踪器计算到达率。三候选耗时是包含建图、求解、平滑和安全复核的三次均值，不含加载场景或编译 MuJoCo。原走廊双箱中原版建图平均 662.2 ms，建图后首次单路查询 2.2 ms。原版可复用图，固定地图重复查询与每次改图重建的成本不同。并发负载也会影响时间。执行耗时与末距按每行九次取均值，曹西501 的第 3 条绕行 21.336 m，拉高了平均执行时间。
+
+### 途中更新
+
+从 `corridor_clear.json` 出发，使用相同三个种子。第 4 s 添加单箱，或第 1.6 s 添加双箱，两组均使原路径剩余段失效。每次都从当前估计位置重新生成三条路线，执行推荐路线，6/6 到达。第 4 s 改为封墙时，三次均取消原路线，执行 1 s 制动，最终水平速度均小于 0.001 m/s，记录为未到达。九次切换前后比较仿真时间、关节与基座状态、控制量和步态策略动作，最大绝对差为零。过程中无接触、无跌倒。
+
+开发中有两类退化。单箱第 2 条在种子 9103 下曾于 10.8 s 触发安全停车。减少贴近障碍处的折线简化后，最小中心间距由 0.35 m 增至 0.45 m，长度由 6.239 m 增至 6.298 m，复测 19.6 s 到达。双箱第 2 条曾于 13.9 s 发生右后脚接触，走廊11 第 3 条曾因定位偏差无法继续。按模拟传感器参数校正水平里程计的前向增益和偏航偏差，两条同种子复测分别 21.0 s、38.6 s 到达。新布局仍可能只找到一两条路线或无解，实际设备需重新标定。
+
+### 复跑
+
+每轮使用新目录。下例一次执行同一布局的全部候选，文件结构、其他场景、动态更新和单路线参数见[使用指南](docs/layouts.md)。静态封墙可单独对 `corridor_wall.json` 运行 `layouts --simulate`。途中加双箱时将下方参数改为 `--change-at 1.6 config/layouts/corridor_slalom.json`，封路为 `--change-at 4 config/layouts/corridor_wall.json`。两种封路均预期返回码 1。
+
+```bash
+mkdir -p runs
+out=$(mktemp -d runs/layouts-XXXXXX)
+for seed in 9101 9102 9103; do
+  bash scripts/python.sh -m go2_gs_image_nav.gsnav.cli layouts --all-routes --compare \
+    --seed "$seed" --out "$out/default/$seed" config/layouts/corridor_{clear,box,slalom}.json
+  for pair in "曹西501 classroom_aisle" "中庭11 atrium_box" "走廊11 long_corridor"; do
+    read -r scene layout <<< "$pair"
+    bash scripts/python.sh -m go2_gs_image_nav.gsnav.cli layouts --all-routes --compare \
+      --course-map "$scene" --seed "$seed" --out "$out/$layout/$seed" "config/layouts/$layout.json"
+  done
+  bash scripts/run_go2_sim.sh --headless --seed "$seed" --layout config/layouts/corridor_clear.json \
+    --change-at 4 config/layouts/corridor_box.json --diagnostics "$out/add-box-$seed.jsonl"
+done
+```
+
+## 历史实验
+
 | 日期 | 提交 / 版本 | 假设与改动 | 场景 / 用例 / 种子 | 指标与结果 | 命令 / 日志 |
 | --- | --- | --- | --- | --- | --- |
 | 2026-11-26 | 教师初始基线 `de36403` | 复现原版导航 | 默认走廊，`case 0`，配置默认验证种子 9101 | 到达，12.5 秒，真实剩余 0.161 米，视觉接受 11 次，无碰撞或跌倒 | `bash scripts/run_go2_sim.sh --headless --case 0` |
