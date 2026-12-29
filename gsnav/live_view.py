@@ -3,15 +3,16 @@ from concurrent.futures import ThreadPoolExecutor
 from zipfile import BadZipFile
 import time
 import tkinter as tk
-from dataclasses import replace
-from tkinter import filedialog, ttk
+from tkinter import ttk
 
 import numpy as np
 from PIL import Image, ImageTk
 
 from ..configuration import DEFAULT_CONFIG
-from ..goal import load_goal
 from .fault_snapshot import FaultRecorder
+from .goal_picker import GoalPicker
+from .layout_editor import LayoutEditor, TOOLS
+from .layout_overlay import marker
 from .map_selection import COURSE_MAPS, prepare_course_map
 from .route_view import ACTUAL, COLORS, MapView
 from .scene_view import SceneView
@@ -26,10 +27,15 @@ class Application:
         self.initial_map = self.current_map = initial_map
         self.loading_map = None
         root.title("Go2 导航实验室 · 3DGS 与 MuJoCo")
+        root.configure(background="#f4f7fa")
         style = ttk.Style(root)
         style.theme_use("clam")
         style.configure(".", background="#f4f7fa", foreground="#193247", font=("sans", 10))
         style.configure("Title.TLabel", font=("sans", 12, "bold"))
+        style.configure("Hint.TLabel", foreground="#4b6376")
+        style.configure("Tool.TButton", padding=(8, 6), width=0)
+        style.configure("On.Tool.TButton", foreground="white", background="#0c6e65", bordercolor="#0c6e65")
+        style.map("On.Tool.TButton", background=[("active", "#09554e")])
         style.configure("TButton", padding=(8, 5), background="#ffffff", bordercolor="#cad5de", width=8)
         style.map("TButton", background=[("active", "#dfebf2")])
         style.configure("Start.TButton", background="#087c72", foreground="white", width=12)
@@ -43,28 +49,42 @@ class Application:
         self.next_tick = time.monotonic()
         self.draw_pending = True
         self.drag = None
+        self.editor = None
         self.images = {}
         self.preview_rgb = {}
 
-        container = ttk.Frame(root, padding=16)
-        container.pack()
-        left = ttk.Frame(container)
+        container = self.container = ttk.Frame(root, padding=16)
+        container.pack(expand=True)
+        left = self.left = ttk.Frame(container)
         left.grid(row=0, column=0, sticky="n")
-        ttk.Label(left, text="Go2   /   3DGS 实时仿真", style="Title.TLabel").pack(anchor="w", pady=(0, 8))
-        self.world = ttk.Label(left)
-        self.world.pack(pady=(5, 2))
-        view_controls = ttk.Frame(left)
+        tools = ttk.Frame(left)
+        tools.pack(fill="x", pady=(0, 9))
+        ttk.Label(tools, text="Go2   /   3DGS", style="Title.TLabel").pack(side="left", padx=(0, 14))
+        self.tool_buttons = {}
+        for key, label in TOOLS:
+            button = ttk.Button(tools, text=label, style="Tool.TButton", command=lambda k=key: self.edit_layout(k))
+            button.pack(side="left", padx=2)
+            self.tool_buttons[key] = button
+        self.world = tk.Canvas(left, width=self.scene_view.width, height=self.scene_view.height,
+                               highlightthickness=0, background="#152a38")
+        self.world.pack(pady=(0, 4))
+        self.world_image = self.world.create_image(0, 0, anchor="nw")
+        view_controls = self.view_controls = ttk.Frame(left)
         view_controls.pack(fill="x")
         ttk.Label(view_controls, text="拖动旋转 · 滚轮缩放").pack(side="left")
         ttk.Checkbutton(view_controls, text="显示完整扫描（含天花板）", variable=self.show_ceiling,
                         command=self.refresh_view).pack(side="right")
-        self.world.bind("<ButtonPress-1>", lambda event: setattr(self, "drag", (event.x, event.y)))
-        self.world.bind("<B1-Motion>", self.rotate)
+        self.world.bind("<ButtonPress-1>", self.world_press)
+        self.world.bind("<B1-Motion>", lambda e: self.editor.motion(e) if self.editor else self.rotate(e))
+        self.world.bind("<ButtonRelease-1>", lambda e: self.editor.release(e) if self.editor else self.end_rotate(e))
+        self.world.bind("<ButtonPress-3>", self.begin_rotate)
+        self.world.bind("<B3-Motion>", self.rotate)
+        self.world.bind("<ButtonRelease-3>", self.end_rotate)
         self.world.bind("<Button-4>", lambda _: self.zoom(.9))
         self.world.bind("<Button-5>", lambda _: self.zoom(1.1))
         self.world.bind("<MouseWheel>", lambda event: self.zoom(.9 if event.delta > 0 else 1.1))
 
-        panel = ttk.Frame(container, padding=(18, 0, 0, 0))
+        panel = self.panel = ttk.Frame(container, padding=(18, 0, 0, 0))
         panel.grid(row=0, column=1, sticky="n")
         map_controls = ttk.Frame(panel)
         map_controls.pack(fill="x")
@@ -76,13 +96,13 @@ class Application:
         self.map_picker = ttk.Combobox(map_controls, textvariable=self.map_choice,
                                        values=choices, state="readonly", width=14)
         self.map_picker.pack(side="left")
-        ttk.Button(map_controls, text="编辑布局", command=self.edit_layout).pack(side="left", padx=4)
-        self.photo_mode = ttk.Button(map_controls, text="退出布局", command=lambda: self.apply_layout(None))
+        ttk.Button(map_controls, text="布局示例", command=self.edit_layout).pack(side="left", padx=4)
+        self.photo_mode = ttk.Button(map_controls, text="照片导航", command=lambda: self.apply_layout(None))
         self.photo_mode.pack(side="left")
         ttk.Button(map_controls, text="故障 (F8)", command=self.save_fault).pack(side="left", padx=4)
         root.bind("<F8>", self.save_fault)
         self.map_picker.bind("<<ComboboxSelected>>", self.switch_map)
-        ttk.Label(panel, text="通行网格 · +X 向右，+Y 向上").pack(anchor="w", pady=(9, 0))
+        ttk.Label(panel, text="俯视图   /   浅色可通行，点击可设置终点", style="Hint.TLabel").pack(anchor="w", pady=(9, 0))
         self.map = tk.Canvas(panel, highlightthickness=0)
         self.map.pack(pady=6)
         self.map.bind("<Button-1>", self.pick)
@@ -100,12 +120,12 @@ class Application:
 
         buttons = ttk.Frame(panel)
         buttons.pack(fill="x", pady=(0, 8))
-        self.open_button = ttk.Button(buttons, text="打开目标图", command=self.open_goal)
+        self.open_button = ttk.Button(buttons, text="选目标照片", command=self.open_goal)
         self.open_button.pack(side="left", padx=(0, 5))
         ttk.Button(buttons, text="开始 / 继续", command=self.start, style="Start.TButton").pack(side="left")
         for label, command in (("暂停", self.pause), ("重置起点", self.reset)):
             ttk.Button(buttons, text=label, command=command).pack(side="left", padx=(5, 0))
-        previews = ttk.Frame(left)
+        previews = self.previews_frame = ttk.Frame(left)
         previews.pack(pady=(12, 0))
         self.previews = {}
         self.preview_labels = {}
@@ -125,12 +145,14 @@ class Application:
         ttk.Label(panel, textvariable=self.notice, wraplength=450, foreground="#933b26").pack(anchor="w", pady=(5, 0))
         self.legend = ttk.Label(panel)
         self.legend.pack(anchor="w", pady=(8, 0))
-        root.bind("<space>", lambda _: self.pause() if self.session.status == "running" else self.start())
+        root.bind("<space>", self.toggle_run)
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.draw()
         root.after(10, self.tick)
 
     def save_fault(self, event=None):
+        if self.editor:
+            return
         if self.job is not None:
             self.notice.set("正在加载，请稍后再按 F8")
             return
@@ -152,11 +174,34 @@ class Application:
         self.map.delete("all")
         self.map.create_image(0, 0, anchor="nw", image=self.map_image)
 
-    def edit_layout(self):
-        if self.job is None:
-            from .layout_editor import LayoutEditor
+    def edit_layout(self, tool="select"):
+        if self.job is not None:
+            return
+        if self.editor is None:
             self.pause()
-            LayoutEditor(self.root, self.session, self.apply_layout)
+            self.drag = None
+            self.panel.grid_remove()
+            self.view_controls.pack_forget()
+            self.previews_frame.pack_forget()
+            self.editor = LayoutEditor(self)
+        self.editor.set_tool(tool)
+        return self.editor
+
+    def finish_edit(self):
+        self.editor = None
+        self.drag = None
+        self.panel.grid()
+        self.view_controls.pack(fill="x")
+        self.previews_frame.pack(pady=(12, 0))
+        self.world.configure(cursor="")
+        self.world.delete("overlay")
+        for button in self.tool_buttons.values():
+            button.configure(style="Tool.TButton")
+        self.draw_pending = True
+
+    def toggle_run(self, event):
+        if self.editor is None and not isinstance(event.widget, ttk.Button):
+            self.pause() if self.session.status == "running" else self.start()
 
     def apply_layout(self, layout, *, live=False):
         if self.job is not None:
@@ -170,7 +215,6 @@ class Application:
 
     def show_routes(self):
         s = self.session
-        self.open_button.configure(state="disabled" if s.layout else "normal")
         self.preview_labels["goal"].configure(text="终点视角" if s.layout else "目标照片")
         self.preview_labels["subgoal"].configure(text="实时深度 · 近亮远暗" if s.layout else "当前子目标")
         for widget in self.routes:
@@ -189,8 +233,8 @@ class Application:
         tip = f"{line} · {plan.planning_ms:.1f} ms · {len(plan.routes)} 条可行 · 低分优先"
         self.route_caption.configure(text=f"无法规划 · {plan.reason}" if plan.reason else tip)
         for i, route in enumerate(plan.routes):
-            text = (f"{i+1}   长度 {route.length_m:.2f} m    中心间距 {route.clearance_m:.2f} m"
-                    f"    评分 {route.score:.2f}" + ("   推荐" if i == 0 else ""))
+            text = (f"{i+1}   长 {route.length_m:.2f} m   间距 {route.clearance_m:.3f} m"
+                    f"   转角 {route.turn_rad:.2f} rad   评分 {route.score:.3f}" + ("   推荐" if i == 0 else ""))
             self.routes[i].configure(text=text)
             self.routes[i].pack(anchor="w")
 
@@ -233,19 +277,21 @@ class Application:
         if self.session.layout is None:
             self.submit(self.session.select_point, xy)
         else:
-            self.apply_layout(replace(self.session.layout, goal=xy))
+            self.edit_layout("goal").set_goal(xy)
 
     def open_goal(self):
         if self.job is not None:
             return
-        path = filedialog.askopenfilename(title="选择目标照片", filetypes=[("图像", "*.png *.jpg *.jpeg")])
-        if path:
-            try:
-                self.session.select_goal(*load_goal(path, fallback_fov=self.session.config["camera"]["horizontal_fov_deg"]))
-                self.notice.set("")
-                self.draw()
-            except (OSError, ValueError) as error:
-                self.notice.set(str(error))
+        if self.session.layout is not None:
+            self.edit_layout("goal").pick_photo()
+        else:
+            self.pause()
+            GoalPicker(self.root, self.session.config, self.use_goal)
+
+    def use_goal(self, rgb, K):
+        self.session.select_goal(rgb, K)
+        self.notice.set("")
+        self.draw_pending = True
 
     def submit(self, action, *args):
         if self.job is not None:
@@ -265,6 +311,19 @@ class Application:
     def reset(self):
         self.submit(self.session.reset)
 
+    def world_press(self, event):
+        if self.editor:
+            self.editor.press(event)
+        else:
+            self.begin_rotate(event)
+
+    def begin_rotate(self, event):
+        if self.job is None and (self.editor is None or not self.editor.busy):
+            self.drag = (event.x, event.y)
+
+    def end_rotate(self, event):
+        self.drag = None
+
     def rotate(self, event):
         if self.drag is None:
             return
@@ -276,12 +335,22 @@ class Application:
         self.refresh_view()
 
     def zoom(self, factor):
+        if self.job is not None or (self.editor is not None and self.editor.busy):
+            return
         camera = self.scene_view.camera
-        camera.distance = float(np.clip(camera.distance*factor, .8, 22.))
+        camera.distance = float(np.clip(camera.distance*factor, .8, 100. if self.editor else 22.))
         self.refresh_view()
 
     def refresh_view(self):
-        self.draw_pending = True
+        if self.editor:
+            self.editor.redraw_world = True
+        else:
+            self.draw_pending = True
+
+    def put_world(self, rgb):
+        self.images["world"] = ImageTk.PhotoImage(Image.fromarray(rgb))
+        self.world.itemconfigure(self.world_image, image=self.images["world"])
+        self.world.delete("overlay")
 
     def put_image(self, key, widget, rgb, size=None):
         image = Image.fromarray(rgb)
@@ -293,8 +362,12 @@ class Application:
     def draw(self):
         s = self.session
         target = s.goal_marker if s.goal_marker is not None else getattr(s.navigator.goal, "image_position_xy", None)
-        self.put_image("world", self.world, self.scene_view.render(show_ceiling=self.show_ceiling.get()))
-        self.map.delete("live")
+        self.put_world(self.scene_view.render(show_ceiling=self.show_ceiling.get()))
+        if target is not None and np.linalg.norm(s.plant.xyyaw[:2] - target) > .45:
+            marker(self.world, self.scene_view.pixel(target))
+        if s.layout and s.layout.look_at is not None:
+            marker(self.world, self.scene_view.pixel(s.layout.look_at), landmark=True)
+        self.map.delete("live", "overlay")
         def line(points, color, width=2, dash=()):
             if points is not None and len(points) > 1:
                 xy = [v for point in points for v in self.view.pixel(point)]
@@ -315,9 +388,18 @@ class Application:
             if routes:
                 line(routes[selected].points, COLORS[selected], width=4)
             dot(s.layout.start, "#15394a", 5)
-            self.legend.configure(text="橙色为新增障碍，粗线为选中路线，蓝线为实际轨迹。\n点击栅格可更换终点。")
+            self.legend.configure(text="评分 = 长度 + 0.12 × 累计转角 + 0.30 / 中心间距\n"
+                                       "橙色为新增障碍，粗线为选中路线，蓝线为实际轨迹。\n"
+                                       "选择左上方工具，可在实景或俯视图中摆放。")
+            if s.layout.look_at is not None:
+                marker(self.map, self.view.pixel(s.layout.look_at), landmark=True)
         line(s.trace, ACTUAL)
-        dot(target, "#e44b46", 5)
+        if target is not None:
+            x, y = self.view.pixel(target)
+            if y >= 33 and x < self.view.size[0]-19:
+                marker(self.map, (x, y))
+            else:
+                dot(target, "#c23750", 6)
         if s.navigator.subgoal_rgb is not None or (s.layout and s.navigator.guide.target is not None):
             dot(s.navigator.guide.target, "#02a977", 4)
         dot(s.plant.xyyaw, "#2478e0", 6)
@@ -396,7 +478,9 @@ class Application:
             self.next_tick = now
             self.last_draw = 0.
             self.draw_pending = True
-        if self.job is None:
+        if self.editor is not None:
+            self.editor.tick(now)
+        elif self.job is None:
             if now >= self.next_tick and self.session.status in ("running", "braking"):
                 period = self.session.control_period
                 # Catch up several control ticks after a slow draw. The physics

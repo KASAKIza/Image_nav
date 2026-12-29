@@ -1,6 +1,7 @@
 """Interactive Go2 image navigation with articulated MuJoCo physics."""
 import argparse
 from contextlib import nullcontext
+from functools import cached_property
 from copy import deepcopy
 import json
 import math
@@ -72,9 +73,28 @@ class Session:
 
     def layout_preview(self):
         self.goal_marker = np.asarray(self.layout.goal)
-        dx, dy = self.goal_marker - self.layout.start[:2]
-        view = self.scene.render([*self.goal_marker, math.atan2(dy, dx)])
+        view = self.scene.render(self.layout.preview_pose)
         self.goal_rgb, self.goal_K = view.rgb, view.K
+
+    @cached_property
+    def goal_database(self):
+        from .navigator import with_atlas
+        database = self.navigator.database
+        if self.layout is not None:
+            return with_atlas(database, self.scene.root, self.scene.renderer, self.scene.mount, self.config)
+        return database
+
+    def match_layout_goal(self, rgb, K):
+        """Locate a photo without changing the running route, EKF or goal."""
+        localize = getattr(self.goal_database, "localize_goal", self.goal_database.localize)
+        try:
+            xy = localize(rgb, K).T_navigation_camera[:2, 3]
+        except cv2.error as error:
+            raise ValueError("无法提取图像特征，请换一张清晰的照片。") from error
+        if not np.isfinite(xy).all():
+            raise ValueError("照片定位未返回有效坐标。")
+        tolerance = self.config["gsnav"].get("localization", {}).get("maximum_goal_projection_m", .5)
+        return tuple(self.scene.base_map.nearest(xy, tolerance=tolerance))
 
     def change_obstacles(self, layout):
         """Replace static obstacles without restarting the robot or resetting the EKF."""

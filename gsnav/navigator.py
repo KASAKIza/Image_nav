@@ -10,6 +10,20 @@ from .model import TemporalPolicy
 from .selection import choose
 
 
+def with_atlas(database, scene_root, renderer, mount, config):
+    """Share the goal association settings between photo navigation and the editor."""
+    options = config["gsnav"].get("localization", {})
+    if not options.get("gaussian_atlas"):
+        return database
+    from .atlas import GaussianAtlas, HybridDatabase
+    return HybridDatabase(database, GaussianAtlas(scene_root, renderer, mount, config),
+                          refine_sparse=options.get("refine_sparse", False),
+                          refine_tracking=options.get("refine_tracking", False),
+                          tracking_candidates=options.get("tracking_candidates"),
+                          extended_refinement_candidates=options.get("extended_refinement_candidates"),
+                          refine_goal=options.get("refine_goal", False))
+
+
 class TemporalNavigator(ImageGoalNavigator):
     def __init__(self, config, scene_root, renderer, *, navigation=None):
         from ..configuration import rig, intrinsics
@@ -18,14 +32,7 @@ class TemporalNavigator(ImageGoalNavigator):
             position_process_sigma_per_sqrt_m=localization.get('position_process_sigma_per_sqrt_m', .03),
             navigation=navigation)
         self.config = config; self.renderer = renderer; self.K = intrinsics(config)
-        if localization.get('gaussian_atlas',False):
-            from .atlas import GaussianAtlas,HybridDatabase
-            options=localization
-            self.database=HybridDatabase(self.database,GaussianAtlas(scene_root,renderer,rig(config),config),
-                refine_sparse=options.get('refine_sparse',False),refine_tracking=options.get('refine_tracking',False),
-                tracking_candidates=options.get('tracking_candidates'),
-                extended_refinement_candidates=options.get('extended_refinement_candidates'),
-                refine_goal=options.get('refine_goal',False))
+        self.database = with_atlas(self.database, scene_root, renderer, rig(config), config)
         self.guide = VisualGuide(self.map, config)
         self.components,_=label(self.map.free)
         self.policy = TemporalPolicy(config['local_policy']['checkpoint'], robot=config['robot'],

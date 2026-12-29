@@ -38,6 +38,24 @@ class ObstacleChangeTests(unittest.TestCase):
             s.tick()
         self.assertEqual(s.status, "running")
 
+    def test_matching_a_draft_photo_does_not_change_the_live_task(self):
+        s = self.session
+        tracker, route, goal = s.navigator.tracker, s.navigator.route, s.navigator.goal
+        camera = np.eye(4)
+        camera[:2, 3] = (-4.8, -2.85)
+        database = SimpleNamespace(localize=lambda rgb, K: SimpleNamespace(T_navigation_camera=camera))
+        with patch("go2_gs_image_nav.gsnav.navigator.with_atlas", return_value=database) as attach:
+            self.assertEqual(s.match_layout_goal(s.goal_rgb, s.goal_K), (-4.8, -2.85))
+            for bad in ((np.nan, 0.), (100., 100.)):
+                camera[:2, 3] = bad
+                with self.assertRaises(ValueError):
+                    s.match_layout_goal(s.goal_rgb, s.goal_K)
+            attach.assert_called_once()
+        self.assertIs(s.navigator.tracker, tracker)
+        self.assertIs(s.navigator.route, route)
+        self.assertIs(s.navigator.goal, goal)
+        self.assertEqual(s.layout, layout("clear"))
+
     def test_replan_preserves_integration_state_and_starts_at_the_estimate(self):
         s = self.session
         before = s.plant

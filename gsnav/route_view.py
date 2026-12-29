@@ -16,7 +16,7 @@ def grid_image(grid):
 
 
 class MapView:
-    def __init__(self, grid, size, *, focus=None):
+    def __init__(self, grid, size, *, focus=None, viewport=None):
         low = grid.origin.copy()
         high = low + np.array(grid.free.shape) * grid.config.resolution_m
         if focus is not None:
@@ -24,6 +24,10 @@ class MapView:
             low = np.maximum(low, points.min(axis=0) - .85)
             high = np.minimum(high, points.max(axis=0) + .85)
         self.scale = min(size / (high - low))
+        if viewport is not None:
+            center, self.scale = viewport
+            half = np.array(size) / (2 * self.scale)
+            low, high = center - half, center + half
         self.size = tuple(np.maximum(1, np.rint((high-low) * self.scale).astype(int)))
         self.origin = np.array([low[0], high[1]])
         self.axes = np.array([self.scale, -self.scale])
@@ -33,7 +37,7 @@ class MapView:
         height = grid.free.shape[1]
         self.background = grid_image(grid).transform(
             self.size, Image.Transform.EXTENT, (left, height-top, right, height-bottom),
-            resample=Image.Resampling.NEAREST)
+            resample=Image.Resampling.NEAREST, fillcolor=(33, 47, 62))
 
     def pixel(self, point):
         return tuple((np.asarray(point)[:2] - self.origin) * self.axes)
@@ -44,6 +48,8 @@ class MapView:
     @classmethod
     def preview(cls, grid, size, layout, boxes, routes):
         focus = [layout.start[:2], layout.goal, *np.reshape(boxes, (-1, 2))]
+        if layout.look_at is not None:
+            focus.append(layout.look_at)
         for route in routes:
             focus.extend(route.points)
         view = cls(grid, size, focus=focus)

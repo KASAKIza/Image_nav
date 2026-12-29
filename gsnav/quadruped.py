@@ -61,20 +61,24 @@ class Go2Plant:
             if previous.obstacle_contacts is not None:
                 self.obstacle_contacts = set()
 
+    def place(self, data, start):
+        """Pose a standing Go2 in simulation data or an independent editor preview."""
+        mujoco.mj_resetData(self.model, data)
+        data.qpos[:3] = [*start[:2], .32]
+        yaw = start[2]
+        data.qpos[3:7] = [math.cos(yaw/2), 0., 0., math.sin(yaw/2)]
+        data.qpos[self.controller.qpos_indices] = self.controller.default
+        mujoco.mj_forward(self.model, data)
+
     def initialise(self, start=None):
         if start is not None:
             self.start=np.asarray(start,dtype=float)
-        mujoco.mj_resetData(self.model, self.data)
-        self.data.qpos[:3] = [*self.start[:2], .32]
-        yaw = self.start[2]
-        self.data.qpos[3:7] = [math.cos(yaw/2), 0., 0., math.sin(yaw/2)]
-        self.data.qpos[self.controller.qpos_indices] = self.controller.default
+        self.place(self.data, self.start)
         self.controller.reset()
         self.remainder = 0.
         self.contact = False
         self.fallen = False
         self.foot_contacts = 0
-        mujoco.mj_forward(self.model, self.data)
         self.step([0., 0.], .6)
 
     @property

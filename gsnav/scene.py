@@ -52,15 +52,16 @@ class Scene:
         sizes = np.bincount(components.ravel()); sizes[0] = 0
         return np.argwhere(components == sizes.argmax())
 
-    def composite(self, view):
-        if not len(self.boxes):
+    def composite(self, view, boxes=None):
+        boxes = self.boxes if boxes is None else boxes
+        if not len(boxes):
             return view
         from .box_render import composite_boxes
-        return composite_boxes(view, self.boxes)
+        return composite_boxes(view, boxes)
 
-    def render(self, body_xyyaw):
+    def render(self, body_xyyaw, *, boxes=None):
         camera = pose(*body_xyyaw, z=self.config['camera']['body_height_m']) @ self.mount
-        return self.composite(self.renderer.render(camera, self.K, *self.size))
+        return self.composite(self.renderer.render(camera, self.K, *self.size), boxes)
 
     def tasks(self, seed, count):
         rng = np.random.default_rng(seed); options = self.config['gsnav']['sampling']

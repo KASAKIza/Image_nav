@@ -1,6 +1,7 @@
 """Editable Go2 poses and rectangular obstacles in navigation metres."""
 from dataclasses import asdict, dataclass
 import json
+import math
 from numbers import Real
 from pathlib import Path
 
@@ -30,10 +31,16 @@ class Layout:
     start: tuple[float, float, float]
     goal: tuple[float, float]
     obstacles: tuple[tuple[float, float, float, float], ...] = ()
+    look_at: tuple[float, float] | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "start", _numbers(self.start, 3, "start"))
         object.__setattr__(self, "goal", _numbers(self.goal, 2, "goal"))
+        if self.look_at is not None:
+            point = _numbers(self.look_at, 2, "look_at")
+            if math.dist(point, self.goal) < .01:
+                raise ValueError("观察目标与终点重合，请将它们分开或移除观察目标。")
+            object.__setattr__(self, "look_at", point)
         if not isinstance(self.obstacles, (list, tuple)):
             raise ValueError("obstacles must be a list of [x, y, width, depth]")
         boxes = tuple(_numbers(b, 4, "obstacle") for b in self.obstacles)
@@ -44,38 +51,59 @@ class Layout:
     @classmethod
     def load(cls, path):
         data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-        if not isinstance(data, dict) or not {"start", "goal"} <= data.keys() <= {"start", "goal", "obstacles"}:
-            raise ValueError("expected start, goal and optional obstacles")
+        if not isinstance(data, dict) or not {"start", "goal"} <= data.keys() <= {
+                "start", "goal", "obstacles", "look_at"}:
+            raise ValueError("expected start, goal and optional obstacles, look_at")
         return cls(**data)
 
     def to_dict(self):
-        return asdict(self)
+        data = asdict(self)
+        if self.look_at is None:
+            data.pop("look_at")
+        return data
+
+    @property
+    def preview_pose(self):
+        """Only the preview faces this optional landmark. Arrival is still positional."""
+        a, b = (self.start, self.goal) if self.look_at is None else (self.goal, self.look_at)
+        return (*self.goal, math.atan2(b[1] - a[1], b[0] - a[0]))
 
     def check_update(self, other):
-        if (self.start, self.goal) != (other.start, other.goal):
-            raise ValueError("途中仅可修改障碍物，起终点或朝向改变时请从起点重跑")
+        if (self.start, self.goal, self.look_at) != (other.start, other.goal, other.look_at):
+            raise ValueError("原位重规划仅可修改障碍物，其他改动请选择从起点重跑。")
 
     def apply(self, base, safety):
-        occupied = base.obstacles.copy()
-        step = base.config.resolution_m
-        bounds = []
-        for i, (x, y, w, h) in enumerate(self.obstacles, 1):
-            center = (np.array([x, y]) - base.origin) / step
-            half = np.array([w, h]) / (2 * step)
-            # Round outwards, ignoring round-off at an exact grid boundary.
-            lo, hi = np.floor(center-half+1e-9), np.ceil(center+half-1e-9)
-            if np.any(lo < 0) or np.any(hi > occupied.shape) or np.any(hi <= lo):
-                raise ValueError(f"obstacle {i} outside map or too small")
-            x0, y0 = lo.astype(int)
-            x1, y1 = hi.astype(int)
-            occupied[x0:x1, y0:y1] = True
-            bounds.append(base.origin + np.stack((lo, hi))*step)
-        grid = NavigationMap(base.floor, occupied, base.origin, base.config)
+        grid, bounds = rasterize(base, self.obstacles)
+        self.validate(grid, safety)
+        return grid, bounds
+
+    def validate(self, grid, safety):
+        if self.look_at is not None and not grid.in_bounds(grid.cells(self.look_at)):
+            raise ValueError("观察目标超出地图范围。")
         if not grid.is_free(self.start[:2]) or not poses_clear(grid, [self.start], safety):
             raise ValueError("起点越界，或机身与障碍物、安全区重叠")
         if not grid.is_free(self.goal):
             raise ValueError("终点越界，或落在障碍物、安全区内")
-        return grid, np.asarray(bounds, float).reshape(-1, 2, 2)
+
+
+def rasterize(base, boxes):
+    """Share snapped box geometry between draft previews, navigation and physics."""
+    occupied = base.obstacles.copy()
+    step = base.config.resolution_m
+    bounds = []
+    for i, (x, y, w, h) in enumerate(boxes, 1):
+        center = (np.array([x, y]) - base.origin) / step
+        half = np.array([w, h]) / (2 * step)
+        # Round outwards, ignoring round-off at an exact grid boundary.
+        lo, hi = np.floor(center-half+1e-9), np.ceil(center+half-1e-9)
+        if np.any(lo < 0) or np.any(hi > occupied.shape) or np.any(hi <= lo):
+            raise ValueError(f"第 {i} 个障碍物超出地图范围或尺寸过小。")
+        x0, y0 = lo.astype(int)
+        x1, y1 = hi.astype(int)
+        occupied[x0:x1, y0:y1] = True
+        bounds.append(base.origin + np.stack((lo, hi))*step)
+    grid = NavigationMap(base.floor, occupied, base.origin, base.config)
+    return grid, np.asarray(bounds, float).reshape(-1, 2, 2)
 
 
 def poses_clear(grid, poses, safety, padding=0.):
