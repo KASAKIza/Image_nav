@@ -6,6 +6,7 @@ import numpy as np
 from ..geometry import wrap
 from ..rgbd import frontal_obstacle
 from .guide import along
+from .layout import poses_clear
 from .safety import ActionShield
 from .recovery import Escape
 from .local_motion import (braking_limit, local_path, local_speed, obstacle_reading,
@@ -124,6 +125,8 @@ class MotionSupervisor:
         self.attempts = 0
         self.resumed = 0
         self.retry_origin = None
+        self.probe = None
+        self.failed_scan = None
         self.direction = 0.
         self.deadline = 0.
         self.target = np.zeros(2)
@@ -255,15 +258,40 @@ class MotionSupervisor:
     def begin_escape(self, nav, reason, now, distance):
         if self.attempts >= 3:
             raise ValueError('stuck_recovery_exhausted')
+        # A retry which meets the same depth stop before moving 25 cm
+        # supplies negative evidence about the previous scan direction.
+        if reason == 'depth' and self.retry_origin is not None and self.direction:
+            frame = nav.frame
+            if np.linalg.norm(frame.T_odometry_base[:2, 3] - self.retry_origin) < .25:
+                self.failed_scan = (frame.odometry_epoch, frame.T_odometry_base.copy(), self.direction)
         self.attempts += 1
         self.retry_origin = self.hold_since = None
+        self.probe = None
         self.monitor = ProgressMonitor()
         self.escape.begin(nav, reason, now, distance)
         self.mode = 'stop'
         return np.zeros(2)
 
+    def scan_order(self, frame):
+        """Prefer the other turn near an unproductive scan, never skip a shield test."""
+        first = (self.attempts - 1) % 2
+        if self.failed_scan is not None:
+            epoch, previous, turn = self.failed_scan
+            current = frame.T_odometry_base
+            if (frame.odometry_epoch != epoch
+                    or np.linalg.norm(current[:2, 3] - previous[:2, 3]) > 2 * self.half_length
+                    or current[:2, 0] @ previous[:2, 0] < .5):
+                self.failed_scan = None
+            elif self.escape is not None and self.escape.reason == 'depth':
+                first = int(turn > 0.)
+        return first, 1-first
+
     def guard_forward(self, nav, applied, now):
-        if self.mode == 'detour':
+        if self.mode == 'probe':
+            # Test the heading we will actually drive, including its full
+            # braking distance, rather than the previously blocked bend.
+            path = np.column_stack((np.arange(31)*.05, np.zeros(31)))
+        elif self.mode == 'detour':
             route = np.vstack((nav.tracker.x[:2], self.escape.waypoints[self.escape.index:]))
             path = local_path(nav, route)
         else:
@@ -316,6 +344,10 @@ class MotionSupervisor:
                 turn = np.array([0., .5 * direction])
                 if self.shield.feasible(nav.tracker.x, [turn], measured_velocity=applied,
                                         applied_command=applied)[0]:
+                    if (self.mode == 'retry' and self.escape is not None and away
+                            and getattr(nav, 'aligned_route', False)
+                            and np.linalg.norm(nav.goal.navigation_position_xy - nav.tracker.x[:2]) > 1.5):
+                        self.probe = (now, nav.tracker.x[2], nav.frame.T_odometry_base[:2, 3].copy())
                     self.depth_state = 'pivot'
                     return turn
             return np.zeros(2)
@@ -329,6 +361,60 @@ class MotionSupervisor:
             self.depth_state = 'slow'
             return np.array([limit, self.target[1]])
         return self.target
+
+    def probe_reserve(self, nav):
+        """Extra room for pose uncertainty, in addition to the body margin."""
+        cov = np.asarray(nav.tracker.P, float)
+        if (cov.shape != (3, 3) or not np.isfinite(cov).all()
+                or not np.allclose(cov, cov.T) or np.linalg.eigvalsh(cov)[0] < -1e-10):
+            return None
+        # A heading error also moves the farthest corner. Sum the two
+        # standard deviations to allow for correlated yaw and translation.
+        sigma_xy = np.sqrt(max(0., np.linalg.eigvalsh(cov[:2, :2])[-1]))
+        extent = np.hypot(self.half_length + .25, self.half_width)
+        uncertainty = 3. * (sigma_xy + extent * np.sqrt(max(0., cov[2, 2])))
+        # Enter with at least 10 cm extra. A second scan may find a narrow
+        # opening; once inside the probe, keep at least one grid cell extra.
+        retrying = self.failed_scan is not None and self.mode == 'probe'
+        floor = max(nav.map.config.resolution_m, .05 if retrying else .10)
+        return max(floor, uncertainty)
+
+    def probe_clear(self, grid, pose, distance, *, reserve=.10):
+        """Test the exact swept rectangle of a straight probe at fixed heading."""
+        direction = np.array([np.cos(pose[2]), np.sin(pose[2])])
+        padding = self.margin + reserve
+        if not clear_segment(grid, pose[:2], direction, distance, self.half_width + padding):
+            return False
+        # A translating rectangle sweeps one longer rectangle. Its centre
+        # advances by half the probe length. Apply the reserve on every
+        # side, including the corners and the space ahead of the nose.
+        midpoint = np.r_[pose[:2] + direction * (distance / 2), pose[2]]
+        safety = dict(body_half_size_m=(self.half_length + distance / 2, self.half_width),
+                      margin_m=padding)
+        return poses_clear(grid, [midpoint], safety)
+
+    def probe_step(self, nav, applied, now):
+        """Do not immediately steer back into a one-sided RGB-D obstruction.
+
+        Try a short straight step only on an open approach. The usual depth
+        guard still requires two clear frames and may stop or pivot again.
+        """
+        since, yaw, origin = self.probe
+        x = nav.tracker.x
+        remaining = .25 - np.linalg.norm(nav.frame.T_odometry_base[:2, 3]-origin)
+        # Keep the probe endpoint fixed. The check covers at least the next
+        # control hold, with the dynamic shield handling stopping distance.
+        hold = self.minimum * self.shield.options["command_hold_s"]
+        reserve = self.probe_reserve(nav)
+        if (reserve is not None and remaining > 0. and now - since < 2.4
+                and abs(wrap(x[2]-yaw)) < .60
+                and self.probe_clear(nav.map, x, max(remaining, hold), reserve=reserve)):
+            step = np.array([self.minimum, 0.])
+            if self.shield.feasible(x, [step], measured_velocity=applied, applied_command=applied)[0]:
+                self.mode = 'probe'
+                return step
+        self.probe = None
+        return None
 
     def local_reference(self, nav, reference, applied):
         variance = max(nav.tracker.P[0, 0], nav.tracker.P[1, 1])
@@ -387,8 +473,7 @@ class MotionSupervisor:
                 safe = self.shield.feasible(nav.tracker.x, turns, measured_velocity=applied,
                                             applied_command=applied)
                 if not self.direction:
-                    # Alternate the first choice on successive attempts.
-                    for index in ((self.attempts - 1) % 2, self.attempts % 2):
+                    for index in self.scan_order(nav.frame):
                         if safe[index]:
                             self.direction = turns[index, 1]
                             break
@@ -423,9 +508,14 @@ class MotionSupervisor:
             if np.linalg.norm(delta) >= .25:
                 self.resumed += 1
                 self.retry_origin = None
+                self.probe = None
             elif now >= self.deadline:
                 raise ValueError('recovery_no_progress')
             else:
+                if self.probe is not None:
+                    step = self.probe_step(nav, applied, now)
+                    if step is not None:
+                        return step
                 # After a terminal scan, take the shorter turn back to the
                 # goal. Avoid fast pivots next to the wall. Retain both guards.
                 if self.precision and self.inspected_goal and reference[0] == 0:
@@ -440,6 +530,17 @@ class MotionSupervisor:
                 return reference.copy() if safe[0] else np.zeros(2)
 
         self.mode = 'normal'
+        if self.center and getattr(nav, "aligned_route", False):
+            self.mode = "passage"
+            terminal = nav.terminal_command()
+            if terminal is not None:
+                return terminal
+            pose = nav.tracker.x
+            route = nav.remaining_route
+            nearest = np.argmin(np.linalg.norm(route-pose[:2], axis=1))
+            delta = along(route[nearest:], .32) - pose[:2]
+            angle = wrap(np.arctan2(delta[1], delta[0])-pose[2])
+            return np.array([self.minimum if abs(angle) < .34 else 0., np.clip(1.6*angle, -1., 1.)])
         if self.direct and self.guard:
             step = self.direct_step(nav, applied)
             if step is not None:

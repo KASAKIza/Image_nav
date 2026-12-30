@@ -12,7 +12,7 @@ from PIL import ImageTk
 from ..configuration import DEFAULT_CONFIG
 from .box_edit import corners, hit_box
 from .goal_picker import GoalPicker
-from .layout import BOX_HEIGHT, Layout, poses_clear, rasterize
+from .layout import BOX_HEIGHT, Layout, rasterize
 from .layout_draft import Draft, Drag, History
 from .layout_overlay import draw_plan, draw_world
 from .route_view import MapView
@@ -30,7 +30,8 @@ HINTS = {
 PLAN_SIZE = (480, 295)
 EXAMPLES = {
     "test2_corridor": {"直线": "corridor_clear", "单箱": "corridor_box",
-                       "双箱": "corridor_slalom", "封路": "corridor_wall"},
+                       "双箱": "corridor_slalom", "窄道": "corridor_narrow",
+                       "西侧门": "corridor_west", "封路": "corridor_wall"},
     "classroom": {"曹西501 · 过道": "classroom_aisle"},
     "atrium": {"中庭11 · 单箱": "atrium_box"},
     "corridor": {"走廊11 · 双箱": "long_corridor"},
@@ -50,12 +51,16 @@ class LayoutEditor:
         self.grid = self.session.scene.base_map
         self.safety = self.session.config["gsnav"]["safety"]
         self.live = (self.session.layout is not None and self.session.status == "paused"
-                     and not self.session.braking_ticks)
+                     and not self.session.braking_ticks and self.session.navigator.tracker.x is not None)
         target = getattr(self.session.navigator.goal, "navigation_position_xy", self.session.goal_marker)
         self.draft = (Draft.from_layout(self.session.layout) if self.session.layout else
                       Draft(tuple(self.session.plant.start), None if target is None else tuple(target)))
         self.preview_map, self.preview_boxes = self.grid, ()
         self.snapped = np.empty((0, 2, 2))
+        self.photos = []
+        if self.session.photo is not None:
+            self.photos.append(self.session.photo)
+            self.draft = replace(self.draft, photo_index=0)
         self.history = History(self.draft)
         self.selection = self.drag = self.pan = self.photo_job = None
         self.tip_3d = self.tip_2d = None
@@ -119,12 +124,13 @@ class LayoutEditor:
         self.clear_button = button(actions, "清空障碍", self.clear)
         self.photo_button = button(actions, "选目标照片", self.pick_photo, right=True)
         samples = EXAMPLES.get(Path(self.session.config["prepared"]).name, {})
+        self.example_buttons = {}
         if samples:
             examples = row(self.panel, 10)
             ttk.Label(examples, text="示例布局").pack(side="left", padx=(3, 8))
             for name, filename in samples.items():
                 path = DEFAULT_CONFIG.parent / "layouts" / f"{filename}.json"
-                button(examples, name, lambda p=path: self.load(p))
+                self.example_buttons[filename] = button(examples, name, lambda p=path: self.load(p))
         ttk.Separator(self.panel).pack(fill="x", pady=3)
         ttk.Label(self.panel, textvariable=self.info, justify="left").pack(anchor="w", pady=(8, 4))
         self.feedback = ttk.Label(self.panel, textvariable=self.status, wraplength=470, justify="left")
@@ -182,7 +188,7 @@ class LayoutEditor:
             return
         focus = None if full else list(self.draft.points())
         if focus and self.live:
-            focus.append(self.session.plant.xyyaw[:2])
+            focus.append(self.session.navigator.tracker.x[:2])
         # Leave screen-space room for the flag and arrow even on a 60 m scan.
         if focus is not None:
             low, high = np.min(focus, axis=0), np.max(focus, axis=0)
@@ -234,7 +240,7 @@ class LayoutEditor:
             return
         points = list(self.draft.points())
         if self.live:
-            points.append(self.session.plant.xyyaw[:2])
+            points.append(self.session.navigator.tracker.x[:2])
         low, high = np.min(points, axis=0), np.max(points, axis=0)
         self.focus = np.r_[(low+high)/2, .15]
         span = (high - low + 1.8) * [self.scene.height/self.scene.width, 1.]
@@ -245,7 +251,7 @@ class LayoutEditor:
 
     def close_up(self):
         if not self.busy:
-            pose = self.session.plant.xyyaw if self.same_start() and self.live else self.draft.start
+            pose = self.session.navigator.tracker.x if self.same_start() and self.live else self.draft.start
             self.focus = np.r_[pose[:2], .25]
             self.camera.distance, self.camera.azimuth, self.camera.elevation = 3.4, 90, -64
             self.redraw_world = True
@@ -384,8 +390,17 @@ class LayoutEditor:
     def clear(self):
         self.commit(replace(self.draft, boxes=()))
 
-    def set_goal(self, point):
-        self.commit(replace(self.draft, goal=tuple(point)), "goal")
+    @property
+    def photo(self):
+        index = self.draft.photo_index
+        return self.photos[index] if index is not None else None
+
+    def set_goal(self, point, *, photo=None):
+        index = None
+        if photo is not None:
+            index = len(self.photos)
+            self.photos.append(photo)
+        self.commit(replace(self.draft, goal=tuple(point), photo_index=index), "goal")
         self.set_tool("select")
         self.fit()
         self.overview()
@@ -433,9 +448,7 @@ class LayoutEditor:
             valid = True
             message = "直线可通行" if grid.line_clear(layout.start[:2], layout.goal) else "直线受阻，应用后尝试绕行"
             if self.live:
-                self.session.layout.check_update(layout)
-                if not poses_clear(grid, [self.session.plant.xyyaw], self.safety):
-                    raise ValueError("障碍物覆盖当前机身或安全区，无法原位重规划。")
+                self.session.check_obstacle_update(layout, grid)
                 can_update = True
             self.show(message)
         except ValueError as error:
@@ -468,7 +481,8 @@ class LayoutEditor:
                 job, self.photo_job = self.photo_job, None
                 self.photo_button.configure(state="normal")
                 try:
-                    self.set_goal(job.result())
+                    photo = job.result()
+                    self.set_goal(photo.xy, photo=photo)
                     if self.apply_button.instate(["!disabled"]):
                         self.show("已从照片匹配终点。请核对红旗位置，确认后应用。")
                 except (ValueError, RuntimeError, OSError, KeyError) as error:
@@ -501,7 +515,7 @@ class LayoutEditor:
             self.preview_label.configure(text="正在将左侧照片与当前地图匹配…")
             self.photo_button.configure(state="disabled")
             self.show("正在定位目标照片，完成后请核对红旗的位置。")
-            self.photo_job = self.app.worker.submit(self.session.match_layout_goal, rgb, K)
+            self.photo_job = self.app.worker.submit(self.session.resolve_photo, rgb, K)
 
     def open(self):
         if self.busy:
@@ -545,14 +559,12 @@ class LayoutEditor:
             layout = self.draft.layout()
             grid, _ = layout.apply(self.grid, self.safety)
             if live:
-                self.session.layout.check_update(layout)
-                if not poses_clear(grid, [self.session.plant.xyyaw], self.safety):
-                    raise ValueError("请把箱子移出机器狗当前的安全区。")
+                self.session.check_obstacle_update(layout, grid)
         except ValueError as error:
             self.show(str(error), error=True)
             return
         self.cancel()
-        self.app.apply_layout(layout, live=live)
+        self.app.apply_layout(layout, live=live, photo=self.photo)
 
     def cancel(self):
         if self.photo_job is not None:

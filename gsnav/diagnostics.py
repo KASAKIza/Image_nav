@@ -1,5 +1,6 @@
 """Read-only JSONL telemetry for the headless Go2 baseline."""
 from collections import deque
+from dataclasses import asdict
 import hashlib
 import json
 from pathlib import Path
@@ -54,9 +55,9 @@ class Trace:
         self.window_ticks = round(2.0 / session.control_period)
         self.motion = deque(maxlen=self.window_ticks)
         self.pending = None
-        self.write("session", case=case, task=task, initial_pose=session.plant.start,
+        self.write("session", case=case, task=task, initial_pose=session.plant.start, **asdict(session.options),
                    task_seed=seed, sensor_seed=session.seed,
-                   policy_seed=None if session.layout is not None else session.navigator.policy.seed,
+                   policy_seed=getattr(session.navigator.policy, "seed", None),
                    python=platform.python_version(), torch=torch.__version__, cuda=torch.version.cuda,
                    mujoco=mujoco.__version__, opencv=cv2.__version__, gpu=torch.cuda.get_device_name(),
                    stall_window_s=2., stall_command_m=.30, stall_displacement_m=.10)
@@ -64,8 +65,9 @@ class Trace:
     def goal(self):
         session = self.session
         image = session.goal_rgb
-        target = "true_camera_xy" if session.layout is None else "body_goal_xy"
-        self.write("goal", **{target: session.goal_marker}, K=session.goal_K,
+        self.write("goal", source=session.goal_source, body_goal_xy=session.layout.goal,
+                   image_xy=None if session.photo is None else session.photo.goal.image_position_xy,
+                   true_camera_xy=None if session.photo is None else session.photo.camera_truth, K=session.goal_K,
                    rgb_sha256=None if image is None else hashlib.sha256(image.tobytes()).hexdigest())
 
     def capture(self):
@@ -76,7 +78,10 @@ class Trace:
                            true_at_capture=session.plant.xyyaw,
                            estimated_at_capture=None if self.tracker.x is None else self.tracker.x.copy(),
                            odometry_xyyaw=planar(frame.T_odometry_base))
-        self.write("capture", **self.sample)
+        # A planar projection drops roll and pitch before the relative transform.
+        # A placement can already touch a wall before the first control tick.
+        initial = dict(contact_ever=session.plant.contact, fallen=session.plant.fallen) if session.step_index == 0 else {}
+        self.write("capture", **self.sample, odometry_matrix=frame.T_odometry_base, **initial)
 
     def query(self, prior):
         self.pending = dict(self.sample, query_time_s=self.session.step_index * self.session.control_period,
@@ -126,14 +131,12 @@ class Trace:
     def plan(self, trigger=None):
         nav = self.session.navigator
         if nav.route is not None:
-            if self.session.layout is not None:
-                self.write("plan", route=nav.route, goal_xy=nav.goal.navigation_position_xy,
-                           trigger=trigger or ("safety" if nav.replans else "layout"),
-                           paths=[r.points for r in nav.proposal.routes],
-                           **nav.proposal.metrics(nav.selected))
-                return
             self.write("plan", route=nav.route, goal_xy=nav.goal.navigation_position_xy,
-                       image_xy=nav.goal.image_position_xy, goal_quality=quality(nav.goal.localization))
+                       image_xy=nav.goal.image_position_xy if nav.goal.localization is not None else None,
+                       goal_quality=quality(nav.goal.localization) if nav.goal.localization is not None else None,
+                       trigger=trigger or nav.plan_trigger,
+                       paths=[r.points for r in nav.proposal.routes],
+                       **nav.proposal.metrics(nav.selected))
 
     def tick(self, command):
         session = self.session
@@ -148,6 +151,7 @@ class Trace:
                     for i, j in sorted(plant.obstacle_contacts)]
         remaining = session.goal_distances
         self.write("tick", true=truth, estimated=self.tracker.x, body_twist=plant.twist,
+                   tilt_deg=session.tilt_deg[-1],
                    command=command, obstacle_contacts=contacts, contact_ever=plant.contact,
                    fallen=plant.fallen, status=session.status, reason=session.reason,
                    estimated_remaining_m=remaining[0], actual_remaining_m=remaining[1],

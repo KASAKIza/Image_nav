@@ -1,85 +1,79 @@
-# Go2 3DGS Image-Goal Navigation
+# Go2 3DGS 图像目标导航
 
-## 可视化布置场景与选择路线
+给一张室内目标照片，机器狗通过预建的 3DGS 地图确定目标位置，再用机载 RGB-D 估计自己的位置。默认按全局路线做几何跟踪。原有时序神经网络保留为可选对照。两种控制器都需要首帧视觉定位。
 
-Windows 已配置本项目的 Docker 镜像和缓存时，**双击 [Go2.cmd](Go2.cmd)**。浏览器会打开本机的仿真窗口。Linux 可用下方命令进入相同的双箱示例。
+## 快速运行
+
+Windows 已配好本项目 Docker 镜像时，双击 [Go2.cmd](Go2.cmd) 打开双箱示例。Linux 在仓库根目录运行下列命令。首次部署见[环境与运行](PROJECT_STATUS.md#环境与运行)。
 
 ```bash
 bash scripts/run_go2_sim.sh --layout config/layouts/corridor_slalom.json
 ```
 
-1. 在左上方选「放机器狗 / 起点」，在实景或俯视图中按下鼠标并拖出朝向。
-2. 选「放终点」点亮红旗，或点「选目标照片」匹配终点。「观察目标」可单独指定终点预览的朝向。
-3. 用「加障碍物」点放或拖出箱子。选「选择 / 移动」可拖动对象、拉动箱角缩放。
-4. 点「应用并重规划」，比较候选路线并选择编号，再点「开始 / 继续」。中途暂停后只改障碍物，可选「原位重规划」。
+1. 选「放机器狗 / 起点」，在三维实景或俯视图中拖出朝向。让相机看见有纹理的墙面、门框或走廊。
+2. 选「选目标照片」导入当前地图的照片。自定义布局还可以直接点「放终点」指定机身目标。
+3. 选「加障碍物」画箱子，点「应用并重规划」，选路线编号后开始。途中暂停并且只改箱子时，可点「原位重规划」。
+4. 首帧匹配失败时调整机器狗朝向。目标图只拍到相似墙面时，优先换成能看见门框或其他细节的照片。若终点不连通，移开障碍物后再规划。
 
-![在 3DGS 实景中摆放机器狗、终点、观察目标和障碍物](docs/navigation/layout-editor.png)
+![机载相机、全局候选路线和障碍物的实际界面](docs/navigation/default-window.png)
 
-[操作与复跑指南](docs/layouts.md) · [示例布局](config/layouts) · [实验记录](EXPERIMENTS.md#布局与绕障验收)
+[摆放、切图和命令行示例](docs/layouts.md) · [本版复测和限制](EXPERIMENTS.md#current-validation) · [故障定位](DIAGNOSTICS.md)
 
-布局模式使用已知起点和机身中心目标。点击「照片导航」或从命令行省略 `--layout` 可使用下方的图像目标导航流程。
+### 复现中庭双箱
 
-## 课程进阶路线 B · 长距离图像目标导航
-
-**机器狗能认出目标，为什么还会卡在门旁？** 在原走廊的西侧长程任务中，碰撞前已有 12 次视觉校正被拒绝。逐帧对照显示，这 12 次相机测量都比里程计预测更接近真值。修正定位后机器狗能过门，但过门后又花了约 34 秒原地转向。因此我们分别改了定位和动作选择，并用相同目标复测。
-
-| 西侧长程，初始路线 13.21 m，种子 9101 | 任务结果 | 停止时真值末距 | 发生障碍接触的控制周期数 |
-| --- | --- | ---: | ---: |
-| 原版算法 | 90 s 超时 | 2.689 m | 854 |
-| 增大 EKF 平移过程噪声 | 81.0 s 到达 | 0.170 m | 86 |
-| 再开启对准后优先前进 | **41.2 s 到达** | **0.087 m** | **0** |
-
-这是早期两项改进的单路线对照。原版复跑一次，两种改进各跑一次。接触周期数不等于独立碰撞次数。[失败时间线](DIAGNOSTICS.md#西侧失败时间线) · [轨迹对照图](docs/navigation/west-comparison.png) · [后续多场景结果](EXPERIMENTS.md#主要结果与适用范围)
-
-### 先跑一次
-
-代码在 [diagnostics/long-navigation 分支](https://github.com/KASAKIza/Image_nav/tree/diagnostics/long-navigation)。首次检出见[环境与运行](PROJECT_STATUS.md#环境与运行)。已有环境请在项目根目录的 Bash 终端运行。
+准备[中庭地图](PROJECT_STATUS.md#新地图准备与坐标)后，在「中庭11」的布局编辑器中打开[双箱布局](experiment_results/visual_navigation/atrium_boxes.json)。三条路线分别走下侧、箱间和上侧。也可用下列命令逐条实跑，每次都会重新匹配首帧。
 
 ```bash
-# 固定西侧起点和目标，自动启动新版演示
-bash scripts/run_go2_sim.sh --start --seed 9101 \
-  --initial-pose -2.03043 0.36527 0.07290 --goal-xy -10 -3 \
-  --efficient-nav --active-recovery
+bash scripts/python.sh -m go2_gs_image_nav.gsnav.cli layouts --course-map 中庭11 \
+  --seed 9101 --all-routes --compare --snapshots --out runs/atrium-trials \
+  experiment_results/visual_navigation/atrium_boxes.json
 ```
 
-要手动换地图或打开照片，使用下面的命令。选择右上角地图，等加载完成，再点「选目标照片」或点击浅色可通行区域，最后点「开始 / 继续」。蓝线为实际轨迹，橙线为规划路线，绿点为子目标。遇到异常按 **F8**，详见[故障记录](DIAGNOSTICS.md#用-f8-定位一次停车)。
+![同一对箱子下，三条规划路线与第一条路线的实际运动轨迹](experiment_results/visual_navigation/atrium_routes.png)
 
-```bash
-bash scripts/run_go2_sim.sh --efficient-nav --active-recovery
-```
+上图是从空地图缓存准备中庭后第一次执行的结果。选中的下侧路线长 5.78 m，实际行程 5.67 m，停稳后距目标 10.79 cm。再次运行时墙钟计量的规划耗时会随负载变化。
 
-| 希望观察的版本 | 启动脚本后追加的参数 |
+## 导航使用的信息
+
+| 输入 | 用途 |
 | --- | --- |
-| 原版导航行为 | 不加改进开关 |
-| 仅改定位 | `--robust-localization` |
-| 定位加优先前进 | `--robust-localization --forward-when-aligned` |
-| 综合导航 | `--efficient-nav` 已包含上述两项，还启用调速、深度保护、里程计标定、窄道及终点控制和基础恢复 |
-| 综合导航加主动脱困 | `--efficient-nav --active-recovery`，允许受限后退和局部绕行 |
+| 目标照片与相机内参 | 先匹配地图特征。纹理较少时，合并多个参考视角的特征，再用颜色和重渲染结果复核。若几何特征不足且渲染不符，会提示换图。合成照片走同一入口。 |
+| 3DGS 地图、可通行栅格、用户声明的障碍 | 渲染参考视图，搜索最多三条候选，检查机身和转弯所需空间。 |
+| 机器狗 RGB-D、相机内外参 | 首帧全局定位。跟踪时对齐实拍图和预测视点的地图渲染。缺少纹理时使用深度和光度残差验证匹配，按观测可信度校正位姿。 |
+| 原始相对里程计 | 相邻观测之间预测位姿，并把延迟的视觉观测传播到当前时刻。 |
 
-`--active-recovery` 单独使用只会连带开启卡滞监测和深度保护。最高前进指令 1.0 m/s 适用于综合导航，实际速度受路线、制动距离和步态影响。下方英文说明保留课程框架的默认流程。
+摆放坐标用于建场。仿真器单独生成传感器读数，导航器接收的配置剔除了扰动参数、任务采样和仿真设置。所有控制器都从估计位姿规划。仿真真值仅用于生成观测、可视化、安全终止和独立验收。照片目标若贴墙，规划器可在原到达范围内选机身能停下的点，验收仍按原目标计算，阈值为 0.22 m。
 
-### 地图与目标照片
+## 同一终点切换导航策略
 
-| 界面地图 | 可直接打开的照片 | 测试重点 |
-| --- | --- | --- |
-| 原走廊 | [long_lower_hall](assets/examples/long_lower_hall/goal.png) · [long_far_end](assets/examples/long_far_end/goal.png) | 过门后继续走至下侧走廊或远端 |
-| 曹西501 | [far_01](assets/examples/classroom/far_01.png) · [far_02](assets/examples/classroom/far_02.png) | 教室内较远目标，观察绕行与接近终点 |
-| 中庭11 | [far_01](assets/examples/atrium/far_01.png) · [far_02](assets/examples/atrium/far_02.png) | 开阔空间巡航与减速 |
-| 走廊11 | [far_01](assets/examples/corridor/far_01.png) · [far_02](assets/examples/corridor/far_02.png) | 长走廊中的持续定位和方向调整 |
+| 用法 | 行为 |
+| --- | --- |
+| `--strategy geometric --planner multi` | 默认。按路线几何生成速度指令，不加载局部导航网络。 |
+| `--strategy geometric --local-speed --speed-cap 0.8` | 路况允许时在直道加速。可将上限换成 `0.5`。 |
+| `--planner single` | 采用单路线规划，可与两种控制器组合。 |
+| `--strategy temporal --planner single` | 时序视觉对照。保留课程导航权重与步态模型。 |
+| `--strategy robust`、`aligned`、`efficient`、`recovery` | 供已有实验复测，逐步加入定位、对准、速度控制和脱困。 |
 
-每张照片旁的同名 `.camera.json` 保存相机内参，请成对保留。**原走廊和走廊11是两张地图。** 首次切换新地图会从课程压缩包提取场景并生成缓存。选图后仍需在地图里定位目标，准备时间不计入仿真秒数。以上照片供手动测试，批量实验另用固定起终点，结果不能直接套用。
+```bash
+# 课程外部照片，导航器只收到图像及内参
+bash scripts/run_go2_sim.sh --headless --goal assets/examples/doorway/goal.png
 
-### 自主工作与证据
+# 在相同地图生成一张目标照片，再由图像定位
+bash scripts/run_go2_sim.sh --headless --seed 9101 --initial-pose -2.03043 0.36527 0.07290 \
+  --goal-xy -10 -3 --max-seconds 90 --diagnostics runs/west-visual.jsonl
 
-课程提供 3DGS 场景、渲染与视觉定位框架、预训练时序策略和 Go2 步态模型。本分支沿用原权重，重点改进定位融合、局部动作选择、速度控制和失败恢复。导航使用相机和里程计估计，仿真真值用于传感器模拟与评估。
+# 行进中放箱并重新规划
+bash scripts/run_go2_sim.sh --headless --layout config/layouts/corridor_clear.json \
+  --change-at 4 config/layouts/corridor_box.json --diagnostics runs/add-box.jsonl
+```
 
-- [项目状态与分工](PROJECT_STATUS.md#版本与协作范围)列出 KASAKIza 的开发内容、队友的独立实验及版本关系。
-- [诊断与代码索引](DIAGNOSTICS.md#新版控制流程)解释从视觉校正到主动脱困的每一步，附故障排查方法。
-- [复现实验](EXPERIMENTS.md#复跑西侧对照)给出原版和各改进版的同条件命令、判据、日志及轨迹图。
+默认速度上限为 0.35 m/s。使用直道调速时请同时指定 `--strategy geometric`，单独添加 `--local-speed` 会沿用旧实验的时序策略。调速可以缩短仿真用时，也会改变机身倾角和停车余量。详见[同题对照](EXPERIMENTS.md#速度与稳定性)。另可查[未筛选的默认任务和目标照片](EXPERIMENTS.md#课程默认任务和目标照片)。
+
+`--goal` 接受图片文件及可选的同名 `.camera.json`。`--goal-xy` 提供合成照片的拍摄位置。`--target-xy` 和布局里的 `goal` 是手工指定的坐标任务，单独统计。`--initial-pose` 只设置仿真摆放位姿。仿真速度由 Go2 关节步态控制器执行。
 
 ## Overview
 
-This project implements image-goal navigation for a Unitree Go2 quadruped using a prebuilt **3D Gaussian Splatting (3DGS) map**. Given a goal photo of a single-floor indoor scene, the robot estimates its pose from live RGB-D observations and odometry, then combines global route planning with a learned local policy to reach the vicinity of the photo's capture location.
+The robot localizes a goal photo in a prebuilt 3D Gaussian Splatting (3DGS) map. It estimates its own pose from the onboard camera and raw relative odometry. A geometric path follower drives the Unitree Go2 by default.
 
 The project includes 3DGS rendering, visual localization, path planning, MuJoCo quadruped simulation, data collection, and local policy training. A prepared scene, example goal images, and pretrained policy weights are included.
 
@@ -114,37 +108,47 @@ The `assets/` directory contains the 3DGS scene, localization reference data, Go
 bash scripts/run_go2_sim.sh
 ```
 
-Open a goal image or click a traversable location on the map, then click **Start / Resume**. The window shows the goal photo, live RGB, current subgoal image, and navigation trajectory. You can pause or reset from the window or exit with Ctrl+C in the terminal.
+Open an image or place a destination on the map, then apply the layout. The first RGB-D frame provides the start pose. Select a route and click **Start / Resume**. The viewer shows the destination, live RGB, trajectory and depth or policy subgoal.
 
-The simulator loads the navigation policy from `assets/gsnav/policy.pt`. It renders RGB-D from the Go2 camera pose using the recorded D435i calibration. Its sensor model adds motion blur during turns, exposure variation, structured depth dropout, and accumulated odometry drift.
+Temporal strategies load the navigation policy from `assets/gsnav/policy.pt`. The simulator renders RGB-D from the Go2 camera pose using the recorded D435i calibration. Its sensor model adds motion blur during turns, exposure variation, structured depth dropout, and accumulated odometry drift.
 
 The window shows accepted visual updates, failed image matches, and rejected pose corrections. During tracking, the pose estimate continues to use odometry when a match fails or a correction is rejected. The window shows the remaining distance from both the tracker estimate and the MuJoCo pose. The navigation controller uses the tracker estimate.
 
 - **`--goal`** loads a supplied photo such as `assets/examples/humanoid/goal.png`.
+- **`--target-xy X Y`** supplies an exact body destination. Either input can override the goal in **`--layout`** while preserving the start and obstacles.
+- **`--strategy`** selects the follower. **`--planner`** selects multi-candidate or single-route planning.
 - **`--start`** starts navigation automatically with a supplied or sampled goal.
 - **`--headless`** runs the same simulation loop in the terminal.
 
 ## Navigation Pipeline
 
-The navigation stack combines visual localization, global route planning, and learned local control.
+Every destination feeds the same planner and the selected local controller.
 
 ```mermaid
 flowchart TD
-    Photo["Goal photo"] --> Pose["Visual localization and pose fusion"]
-    Map["Prebuilt 3DGS map"] --> Pose
+    Photo["Goal photo + intrinsics"] --> Match["Match camera pose and project to map"]
+    Map["Prebuilt 3DGS map"] --> Match
+    Match --> Goal["Body destination XY"]
+    Point["Map click or layout"] --> Goal
+    Goal --> Route["Global route planning"]
+    RGBD --> Start["First-frame visual localization"] --> Pose["Pose fusion"]
+    Map --> Pose
     Map --> Grid["Traversability grid"]
     RGBD["Live RGB-D"] --> Pose
     Odom["Odometry"] --> Pose
-    Pose --> Route["Global route planning"]
+    Pose --> Route
     Grid --> Route
-    Route --> Subgoal["Local subgoal selection"]
+    Route --> Select["Selected route"]
+    Select -->|"Geometric"| Follower["Lookahead tracking"]
+    Select -->|"Temporal"| Subgoal["Local subgoal selection"]
     Subgoal --> Render["3DGS subgoal image rendering"]
     Map --> Render
     Render -->|"Subgoal RGB"| Policy["Local navigation policy"]
     RGBD -->|"Last four RGB-D frames"| Policy
     Policy -->|"Candidate action scores"| Action["Action selection"]
-    Route --> Action
-    Action -->|"Default"| Go2["Go2 motion control in MuJoCo"]
+    Select --> Action
+    Follower --> Go2["Go2 motion control in MuJoCo"]
+    Action --> Go2
     Action -->|"Optional"| Motion["Speed control, depth checks and recovery"]
     RGBD --> Motion
     Route --> Motion
@@ -161,11 +165,13 @@ flowchart TD
 | --- | --- | --- |
 | Map and rendering | [map.py](map.py), [rendering.py](rendering.py) | Load the 3DGS map and render RGB-D from a camera pose. |
 | Visual localization | [localization.py](localization.py), [gsnav/atlas.py](gsnav/atlas.py), [navigator.py](navigator.py) | Match reference images, estimate camera poses, and fuse visual estimates with odometry. |
-| Global planning | [navigation_map.py](navigation_map.py), [visual_route.py](visual_route.py) | Build the traversability grid and plan routes with clearance constraints. |
+| Navigation options | [gsnav/strategy.py](gsnav/strategy.py), [gsnav/live_sim.py](gsnav/live_sim.py) | Resolve the destination once, then apply independent navigation choices. |
+| Global planning | [navigation_map.py](navigation_map.py), [visual_route.py](visual_route.py), [gsnav/candidates.py](gsnav/candidates.py) | Build the traversability grid and plan one route or several candidates. |
+| Route execution | [gsnav/layout_navigation.py](gsnav/layout_navigation.py), [control.py](control.py) | Maintain the selected route, check footprints and compute geometric tracking commands. |
 | Subgoal generation | [gsnav/guide.py](gsnav/guide.py) | Select and update a nearby subgoal along the route. |
 | Local policy | [gsnav/model.py](gsnav/model.py) | Process RGB-D history and a subgoal image to predict candidate actions and a short path. |
 | Action selection | [gsnav/navigator.py](gsnav/navigator.py) | Rank policy actions using route guidance and turn continuity. |
-| Adaptive control | [gsnav/motion.py](gsnav/motion.py), [gsnav/local_motion.py](gsnav/local_motion.py), [gsnav/odometry_scale.py](gsnav/odometry_scale.py) | Calibrate forward odometry, adapt speed and check depth along the route. |
+| Adaptive control | [gsnav/motion.py](gsnav/motion.py), [gsnav/local_motion.py](gsnav/local_motion.py) | Adapt speed and check depth along the route in optional control modes. |
 | Recovery | [gsnav/recovery.py](gsnav/recovery.py) | Check the retreat path and score local detours before replanning. |
 | Map selection and diagnostics | [gsnav/map_selection.py](gsnav/map_selection.py), [gsnav/fault_snapshot.py](gsnav/fault_snapshot.py), [gsnav/diagnostic_report.py](gsnav/diagnostic_report.py) | Prepare course scans, save F8 snapshots and plot headless traces. |
 | Simulated observations | [gsnav/sim_sensors.py](gsnav/sim_sensors.py) | Apply RGB-D disturbances and accumulate odometry error from simulated motion. |
@@ -173,13 +179,13 @@ flowchart TD
 
 The root-level `navigator.py` provides goal localization and pose fusion. `gsnav/navigator.py` connects those estimates to route planning, subgoal rendering, policy inference, and action selection.
 
-### Local Navigation Policy
+### Optional Temporal Policy
 
 `TemporalPolicy` takes the four most recent RGB-D frames and the current subgoal RGB image. Images are resized to 96 × 72 before inference. The policy outputs candidate action probabilities, five short-horizon waypoints in the robot body frame, and a local distance prediction.
 
-During simulation, the action selector combines the predicted probabilities with route progress and turn continuity. It returns forward velocity `vx` in m/s and yaw rate `wz` in rad/s. MuJoCo simulates physical contact with the scene. A leg can brush an obstacle and the control loop continues. A fall ends the run. The waypoint and distance predictions provide auxiliary training signals.
+The selector scores progress and turn continuity. The controller limits acceleration and sends a forward velocity and yaw rate to the gait policy. Contact or a fall ends the simulation.
 
-The simulation entry points are `Session.begin()`, which localizes the selected goal and the robot's starting pose and builds a route, and `Session.tick()`, which captures observations, updates the pose, runs the local policy, and advances the simulation. `Session.capture()` passes simulated RGB-D and odometry to the navigator. The desktop UI and headless mode share this loop. [Simulation loop](gsnav/live_sim.py) · [Desktop UI](gsnav/live_view.py)
+`Session.prepare_destination()` matches the initial robot image and builds a route from the measured pose. `Session.begin()` activates a selected path. `Session.tick()` updates observations and commands, then advances physics. The [desktop UI](gsnav/live_view.py) and [headless mode](gsnav/live_sim.py) share the same loop.
 
 ## Configuration and Maps
 

@@ -35,19 +35,37 @@ def rank_actions(pose_xyyaw, target, velocities, probabilities, *, horizon_s, we
     return probability/probability.sum()
 
 
+def follow_candidate(pose_xyyaw, route, velocities, probabilities):
+    """Account for the next bend of the path, even when the rendered view is farther away."""
+    xy = pose_xyyaw[:2]
+    closest = np.argmin(np.linalg.norm(route - xy, axis=1))
+    dx, dy = along(route[closest:], .32) - xy
+    difference = math.atan2(dy, dx) - pose_xyyaw[2]
+    error = math.atan2(math.sin(difference), math.cos(difference))
+    v, w = velocities.T
+    # The actor chooses among feasible actions. Prefer turning before driving
+    # across a bend, then allow one yaw bin of deviation around the route tangent.
+    preferred = (v == 0) & (w * error > 0) if abs(error) > .34 else v > 0
+    if (preferred & (probabilities > 0)).any():
+        probabilities = np.where(preferred, probabilities, 0.)
+    desired = np.clip(1.6 * error, -1., 1.)
+    return probabilities * np.exp(-.5 * ((w - desired) / .25)**2)
+
+
 class VisualGuide:
     def __init__(self, navigation, config):
-        self.map = navigation
-        self.config = config; self.target = self.origin = None; self.heading = None
-        self.serial = 0
-        self.route = None
+        self.map, self.config = navigation, config
         self.on_refresh = None
+        self.reset()
 
     @cached_property
     def planner(self):
         return ExternalRoutePlanner(self.map)
 
-    def reset(self): self.target = self.origin = self.route = None; self.serial = 0
+    def reset(self, fixed_route=None):
+        self.target = self.origin = self.heading = None
+        self.route = self.fixed_route = fixed_route
+        self.serial = self.progress = 0
 
     def update(self, current_xy, final_xy):
         p = np.asarray(current_xy)
@@ -63,11 +81,18 @@ class VisualGuide:
                     triggers.append("displacement")
                 if np.linalg.norm(p-self.target) <= options["subgoal_radius_m"]:
                     triggers.append("subgoal_radius")
-        route = self.planner.path(p, final_xy)
+        if self.fixed_route is None:
+            route = self.planner.path(p, final_xy)
+        else:
+            # Refresh the view along the selected candidate, never a new shortest path.
+            remaining = self.fixed_route[self.progress:]
+            self.progress += int(np.argmin(np.linalg.norm(remaining - p, axis=1)))
+            route = np.vstack((p, self.fixed_route[self.progress:]))
         self.route = route
         target = along(route, options['lookahead_m'])
         start = route[0]
-        if not (self.map.line_clear(start, target) or self.planner.footprint_line_clear(start, target)):
+        if not (self.map.line_clear(start, target) or
+                (self.fixed_route is None and self.planner.footprint_line_clear(start, target))):
             candidates = [q for q in route if np.linalg.norm(q-start) <= options['lookahead_m']]
             visible = [q for q in candidates if self.map.line_clear(start, q)]
             if visible: target = visible[-1].copy()

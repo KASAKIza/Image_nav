@@ -6,6 +6,7 @@ import numpy as np
 
 from go2_gs_image_nav.configuration import DEFAULT_CONFIG, intrinsics, load_config, rig
 from go2_gs_image_nav.control import make_controller
+from go2_gs_image_nav.gsnav.live_sim import navigation_config
 from go2_gs_image_nav.gsnav.motion import MotionSupervisor
 from go2_gs_image_nav.gsnav.quadruped import Go2Plant
 from go2_gs_image_nav.navigation_map import MapConfig, NavigationMap
@@ -42,7 +43,7 @@ def main():
     for guard in (False, True):
         config['gsnav']['depth_guard'] = guard
         plant.initialise()
-        motion = MotionSupervisor(nav, config)
+        motion = MotionSupervisor(nav, navigation_config(config))
         controller = make_controller(dict(config['robot'], maximum_speed=1.))
         command = np.zeros(2)
         closest = 4.

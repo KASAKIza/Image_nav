@@ -18,15 +18,16 @@ class RouteFollower:
         if self.route.ndim!=2 or self.route.shape[1]!=2 or len(self.route)<2 or not np.isfinite(self.route).all():
             raise ValueError('route must have at least two finite XY points')
         self.maximum_speed,self.maximum_turn=maximum_speed,maximum_turn
+        self.arrival = self.route[-1]
         self.radius,self.lookahead=goal_radius_m,lookahead_m
         self.progress=0
         self.completed=False
         self.pivot_threshold = pivot_threshold
         self.target = self.route[0]
 
-    def reference(self,xyyaw):
+    def reference(self, xyyaw, *, follow_chord=False):
         p=np.asarray(xyyaw[:2]);yaw=float(xyyaw[2])
-        if np.linalg.norm(self.route[-1]-p)<=self.radius:
+        if np.linalg.norm(self.arrival-p)<=self.radius:
             self.completed=True;return np.zeros(2)
         while self.progress<len(self.route)-2:
             a,b=self.route[self.progress:self.progress+2]
@@ -44,10 +45,13 @@ class RouteFollower:
             remaining-=distance;target=self.route[index+1].copy();index+=1
             if index==len(self.route)-1:break
         self.target = target
-        direction=target-p
-        error=float(wrap(math.atan2(direction[1],direction[0])-yaw))
-        w=float(np.clip(1.6*error,-self.maximum_turn,self.maximum_turn))
-        # Turn on the spot before a large heading change. Sign is the shortest
-        # signed angular distance; no final heading or forced full rotation.
-        v=0. if abs(error)>self.pivot_threshold else self.maximum_speed
+        def heading_error(origin):
+            dx, dy = target - origin
+            return float(wrap(math.atan2(dy, dx) - yaw))
+
+        error = heading_error(p)
+        v = 0. if abs(error) > self.pivot_threshold else self.maximum_speed
+        if v and follow_chord:
+            error = heading_error(a)
+        w = float(np.clip(1.6*error, -self.maximum_turn, self.maximum_turn))
         return np.array([v,w])

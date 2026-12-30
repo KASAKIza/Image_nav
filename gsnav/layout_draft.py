@@ -14,6 +14,8 @@ class Draft:
     goal: tuple | None = None
     boxes: tuple = ()
     look_at: tuple | None = None
+    # Session-local index only. Saved layouts contain the resolved coordinates.
+    photo_index: int | None = None
 
     @classmethod
     def from_layout(cls, layout):
@@ -42,8 +44,10 @@ class Draft:
     def remove(self, key):
         if isinstance(key, int):
             return replace(self, boxes=self.boxes[:key] + self.boxes[key + 1:])
-        if key in ("goal", "look_at"):
-            return replace(self, **{key: None})
+        if key == "goal":
+            return replace(self, goal=None, photo_index=None)
+        if key == "look_at":
+            return replace(self, look_at=None)
         return self
 
 
@@ -79,9 +83,13 @@ class Drag:
             key = action[5:]
             old = getattr(draft, key)
             point = tuple(o + (b - a) for o, a, b in zip(old, self.anchor, xy))
+            if key == "goal":
+                return replace(draft, goal=point, photo_index=None)
             return replace(draft, **{key: point + old[2:]})
-        if action in ("goal", "look_at"):
-            return replace(draft, **{action: xy})
+        if action == "goal":
+            return replace(draft, goal=xy, photo_index=None)
+        if action == "look_at":
+            return replace(draft, look_at=xy)
         raise ValueError(action)
 
 

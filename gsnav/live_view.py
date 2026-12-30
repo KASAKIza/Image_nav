@@ -10,12 +10,12 @@ from PIL import Image, ImageTk
 
 from ..configuration import DEFAULT_CONFIG
 from .fault_snapshot import FaultRecorder
-from .goal_picker import GoalPicker
 from .layout_editor import LayoutEditor, TOOLS
 from .layout_overlay import marker
 from .map_selection import COURSE_MAPS, prepare_course_map
 from .route_view import ACTUAL, COLORS, MapView
 from .scene_view import SceneView
+from .strategy import NavigationOptions, PLANNERS, STRATEGIES
 
 
 class Application:
@@ -42,6 +42,7 @@ class Application:
         style.map("Start.TButton", background=[("active", "#06665d")])
         self.scene_view = SceneView(session)
         self.show_ceiling = tk.BooleanVar(value=False)
+        self.auto_camera = tk.BooleanVar(value=True)
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.job = None
         self.closed = False
@@ -72,6 +73,8 @@ class Application:
         view_controls = self.view_controls = ttk.Frame(left)
         view_controls.pack(fill="x")
         ttk.Label(view_controls, text="拖动旋转 · 滚轮缩放").pack(side="left")
+        ttk.Checkbutton(view_controls, text="自动避开遮挡", variable=self.auto_camera,
+                        command=self.refresh_view).pack(side="left", padx=12)
         ttk.Checkbutton(view_controls, text="显示完整扫描（含天花板）", variable=self.show_ceiling,
                         command=self.refresh_view).pack(side="right")
         self.world.bind("<ButtonPress-1>", self.world_press)
@@ -97,12 +100,25 @@ class Application:
                                        values=choices, state="readonly", width=14)
         self.map_picker.pack(side="left")
         ttk.Button(map_controls, text="布局示例", command=self.edit_layout).pack(side="left", padx=4)
-        self.photo_mode = ttk.Button(map_controls, text="照片导航", command=lambda: self.apply_layout(None))
-        self.photo_mode.pack(side="left")
         ttk.Button(map_controls, text="故障 (F8)", command=self.save_fault).pack(side="left", padx=4)
         root.bind("<F8>", self.save_fault)
         self.map_picker.bind("<<ComboboxSelected>>", self.switch_map)
-        ttk.Label(panel, text="俯视图   /   浅色可通行，点击可设置终点", style="Hint.TLabel").pack(anchor="w", pady=(9, 0))
+        choices = ttk.Frame(panel)
+        choices.pack(fill="x", pady=(10, 0))
+        self.pickers = {}
+        fields = (("strategy", "导航策略", STRATEGIES, 22),
+                  ("planner", "全局规划", PLANNERS, 10))
+        for column, (key, title, labels, width) in enumerate(fields):
+            choices.columnconfigure(column, weight=1)
+            gap = (0, 8) if column < len(fields) - 1 else 0
+            ttk.Label(choices, text=title).grid(row=0, column=column, sticky="w", pady=(0, 3))
+            picker = ttk.Combobox(choices, values=list(labels.values()), state="readonly", width=width)
+            picker.grid(row=1, column=column, sticky="ew", padx=gap)
+            picker.bind("<<ComboboxSelected>>", self.choose_navigation)
+            self.pickers[key] = (picker, labels)
+        self.sync_choices()
+        self.goal_caption = ttk.Label(panel, style="Hint.TLabel")
+        self.goal_caption.pack(anchor="w", pady=(9, 0))
         self.map = tk.Canvas(panel, highlightthickness=0)
         self.map.pack(pady=6)
         self.map.bind("<Button-1>", self.pick)
@@ -148,7 +164,8 @@ class Application:
         root.bind("<space>", self.toggle_run)
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.draw()
-        root.after(10, self.tick)
+        self.tick_job = root.after(10, self.tick)
+        self.autostart_job = None
 
     def save_fault(self, event=None):
         if self.editor:
@@ -203,23 +220,48 @@ class Application:
         if self.editor is None and not isinstance(event.widget, ttk.Button):
             self.pause() if self.session.status == "running" else self.start()
 
-    def apply_layout(self, layout, *, live=False):
+    def sync_choices(self):
+        for key, (picker, labels) in self.pickers.items():
+            picker.set(labels[getattr(self.session.options, key)])
+
+    def choose_navigation(self, _event=None):
+        if self.job is not None:
+            self.sync_choices()
+            return
+        if self.session.status in ("running", "paused", "braking"):
+            self.sync_choices()
+            self.notice.set("请先重置起点再切换导航策略，终点和障碍物会保留。")
+            return
+        options = NavigationOptions(**{key: list(labels)[picker.current()]
+                                       for key, (picker, labels) in self.pickers.items()})
+        if options != self.session.options:
+            self.apply_layout(self.session.layout, options=options, photo=self.session.photo)
+
+    def apply_layout(self, layout, *, live=False, options=None, photo=None):
         if self.job is not None:
             return
         s = self.session
         s.stop()
         self.loading_map = self.current_map
         self.map_picker.configure(state="disabled")
-        self.submit(s.change_obstacles if live else s.reconfigure, layout)
-        self.status.set("正在更新碰撞模型并重新规划…")
+        if live:
+            self.submit(s.change_obstacles, layout)
+        else:
+            self.submit(s.reconfigure, layout, options, photo)
+        self.status.set("正在加载导航策略并规划路线…" if options else "正在更新布局并规划路线…")
 
     def show_routes(self):
         s = self.session
-        self.preview_labels["goal"].configure(text="终点视角" if s.layout else "目标照片")
-        self.preview_labels["subgoal"].configure(text="实时深度 · 近亮远暗" if s.layout else "当前子目标")
+        if s.layout is None:
+            self.goal_caption.configure(text="点击浅色区域设置终点，或选择目标照片")
+        else:
+            source = "照片匹配终点" if s.photo else "坐标终点"
+            x, y = s.layout.goal
+            self.goal_caption.configure(text=f"{source}  ({x:.2f}, {y:.2f}) m    ·    点击浅色区域更换终点")
+        self.preview_labels["goal"].configure(text="目标照片" if s.photo else "终点视角")
+        self.preview_labels["subgoal"].configure(text="当前子目标" if s.options.temporal else "实时深度 · 近亮远暗")
         for widget in self.routes:
             widget.pack_forget()
-        self.photo_mode.configure(state="disabled" if s.layout is None else "normal")
         if s.layout is None:
             self.route_caption.configure(text="浅色可选目标 · 棕色障碍 · 灰色地面支持 · 深色未确认")
             return
@@ -230,11 +272,14 @@ class Application:
             line = "原位重规划 · " + line
         elif not plan.line_clear and s.scene.base_map.line_clear(s.layout.start[:2], s.layout.goal):
             line = "新增障碍阻断直线"
-        tip = f"{line} · {plan.planning_ms:.1f} ms · {len(plan.routes)} 条可行 · 低分优先"
+        method = "单路线规划" if s.options.planner == "single" else f"{len(plan.routes)} 条可行 · 低分优先"
+        tip = f"{line} · {plan.planning_ms:.1f} ms · {method}"
         self.route_caption.configure(text=f"无法规划 · {plan.reason}" if plan.reason else tip)
         for i, route in enumerate(plan.routes):
             text = (f"{i+1}   长 {route.length_m:.2f} m   间距 {route.clearance_m:.3f} m"
-                    f"   转角 {route.turn_rad:.2f} rad   评分 {route.score:.3f}" + ("   推荐" if i == 0 else ""))
+                    f"   转角 {route.turn_rad:.2f} rad")
+            if s.options.planner == "multi":
+                text += f"   评分 {route.score:.3f}" + ("   推荐" if i == 0 else "")
             self.routes[i].configure(text=text)
             self.routes[i].pack(anchor="w")
 
@@ -268,30 +313,18 @@ class Application:
             path = prepare_course_map(name)
         else:
             path = self.initial_config if name == self.initial_map else DEFAULT_CONFIG
-        return self.load_map(path)
+        return self.load_map(path, self.session.options)
 
     def pick(self, event):
         if self.job is not None:
             return
         xy = self.view.xy((event.x, event.y))
-        if self.session.layout is None:
-            self.submit(self.session.select_point, xy)
-        else:
-            self.edit_layout("goal").set_goal(xy)
+        self.edit_layout("goal").set_goal(xy)
 
     def open_goal(self):
         if self.job is not None:
             return
-        if self.session.layout is not None:
-            self.edit_layout("goal").pick_photo()
-        else:
-            self.pause()
-            GoalPicker(self.root, self.session.config, self.use_goal)
-
-    def use_goal(self, rgb, K):
-        self.session.select_goal(rgb, K)
-        self.notice.set("")
-        self.draw_pending = True
+        self.edit_layout("goal").pick_photo()
 
     def submit(self, action, *args):
         if self.job is not None:
@@ -329,6 +362,8 @@ class Application:
             return
         x, y = self.drag
         camera = self.scene_view.camera
+        if not self.editor:
+            self.auto_camera.set(False)
         camera.azimuth += .4*(event.x-x)
         camera.elevation = np.clip(camera.elevation-.4*(event.y-y), -85, 5)
         self.drag = (event.x, event.y)
@@ -362,7 +397,8 @@ class Application:
     def draw(self):
         s = self.session
         target = s.goal_marker if s.goal_marker is not None else getattr(s.navigator.goal, "image_position_xy", None)
-        self.put_world(self.scene_view.render(show_ceiling=self.show_ceiling.get()))
+        self.put_world(self.scene_view.follow(show_ceiling=self.show_ceiling.get(),
+                                              avoid_occlusion=self.auto_camera.get()))
         if target is not None and np.linalg.norm(s.plant.xyyaw[:2] - target) > .45:
             marker(self.world, self.scene_view.pixel(target))
         if s.layout and s.layout.look_at is not None:
@@ -388,8 +424,9 @@ class Application:
             if routes:
                 line(routes[selected].points, COLORS[selected], width=4)
             dot(s.layout.start, "#15394a", 5)
-            self.legend.configure(text="评分 = 长度 + 0.12 × 累计转角 + 0.30 / 中心间距\n"
-                                       "橙色为新增障碍，粗线为选中路线，蓝线为实际轨迹。\n"
+            scoring = ("评分 = 长度 + 0.12 × 累计转角 + 0.30 / 中心间距\n"
+                       if s.options.planner == "multi" else "")
+            self.legend.configure(text=scoring + "橙色为新增障碍，粗线为选中路线，蓝线为实际轨迹。\n"
                                        "选择左上方工具，可在实景或俯视图中摆放。")
             if s.layout.look_at is not None:
                 marker(self.map, self.view.pixel(s.layout.look_at), landmark=True)
@@ -403,7 +440,7 @@ class Application:
         if s.navigator.subgoal_rgb is not None or (s.layout and s.navigator.guide.target is not None):
             dot(s.navigator.guide.target, "#02a977", 4)
         dot(s.plant.xyyaw, "#2478e0", 6)
-        third = s.frame.depth_m if s.layout else s.navigator.subgoal_rgb
+        third = s.navigator.subgoal_rgb if s.options.temporal else s.frame.depth_m
         for key, rgb in (("goal", s.goal_rgb), ("rgb", s.frame.rgb), ("subgoal", third)):
             if key in self.preview_rgb and self.preview_rgb[key] is rgb:
                 continue
@@ -415,7 +452,10 @@ class Application:
             self.put_image(key, self.previews[key], rgb, (200, 150))
         ready = "请选择目标图或点击地图" if s.goal_rgb is None else "目标已选，点击开始"
         if s.layout is not None:
-            ready = "无安全路线，请编辑布局" if s.navigator.proposal.reason else "布局已加载，选择路线后开始"
+            ready = ("无法规划，请检查起点和终点" if s.navigator.proposal.reason
+                     else "终点已确定，可切换策略或开始导航")
+            if s.navigator.tracker.x is None:
+                ready = "首帧未能定位，请让相机朝向纹理清晰的区域"
         labels = dict(ready=ready, paused="已暂停", running="正在实时导航",
                       braking="到达目标附近，停车中", reached="到达目标附近并停车", failed="任务中止")
         estimated, actual = s.goal_distances
@@ -425,25 +465,33 @@ class Application:
         if s.status == "reached" and actual > s.navigator.stopping_radius:
             status = "定位认为已到达，实际位置偏离目标"
         issue = s.reason or (s.visual_issue if s.status == "running" else None)
+        issue = {"estimated_arrival_outside_goal": "停车后实际位置超出验收半径",
+                 "obstacle_contact": "机身接触障碍物",
+                 "time_limit": "达到仿真时间上限",
+                 "safety check blocked motion after two replans": "两次重规划后仍无安全动作",
+                 "no safe route": "没有可安全执行的路线"}.get(issue, issue)
         self.status.set(status + (f" · {issue}" if issue else ""))
         vx, wz = s.command
-        distances = "" if estimated is None else f"\n目标剩余　估计 {estimated:.2f} m / 实际 {actual:.2f} m"
+        distances = "" if estimated is None else (
+            f"\n距终点　估计 {estimated:.3f} m / 实际 {actual:.3f} m / 验收 ≤ {s.navigator.stopping_radius:.2f} m")
         counts = s.visual_counts
         visual = f"\n视觉定位　接受 {counts['accepted']} / 未匹配 {counts['no_match']} / 拒绝 {counts['rejected']}"
         motion = ""
         if s.layout is not None:
             motion = (f"\n避障检查　接触 {'有' if s.plant.contact else '无'}"
                       f" / 跌倒 {'有' if s.plant.fallen else '无'}"
-                      f" / 途中改图 {len(s.layout_changes)} 次 / 安全重规划 {s.navigator.replans} 次")
+                      f" / 改图 {len(s.layout_changes)} 次 / 重规划 "
+                      f"{s.navigator.replans+s.navigator.recovery_replans+len(s.layout_changes)} 次")
         if s.motion is not None:
             modes = dict(passage="窄道对准", reverse="沿原路后退", settle="等待站稳", detour="绕行障碍",
                          normal="常速策略", cruise="直道加速", stop="卡滞停车",
-                         scan="转向观察", replan="重新规划", retry="尝试通行", blocked="等待安全动作")
+                         scan="转向观察", replan="重新规划", retry="尝试通行", probe="确认前方通道",
+                         blocked="等待安全动作")
             mode = modes[s.motion.mode] if s.status == "running" else "待命"
             if s.status == "running":
                 mode = {"stop": "前方障碍停车", "missing": "深度不足停车", "hold": "等待确认",
                         "slow": "前方障碍减速", "pivot": "避障原地转向"}.get(s.motion.depth_state, mode)
-            motion = f"\n运动控制　{mode}　尝试 {s.motion.attempts} 次　恢复移动 {s.motion.resumed} 次"
+            motion += f"\n运动控制　{mode}　尝试 {s.motion.attempts} 次　恢复移动 {s.motion.resumed} 次"
         self.metrics.set(
             f"仿真 {s.step_index*s.control_period:.1f} s　速度指令 {vx:.2f} m/s / {wz:.2f} rad/s"
             + distances + visual + motion)
@@ -471,6 +519,7 @@ class Application:
                 self.notice.set(str(error))
             finally:
                 if self.loading_map is not None:
+                    self.sync_choices()
                     self.map_choice.set(self.current_map)
                     self.map_picker.configure(state="readonly")
                     self.loading_map = None
@@ -501,16 +550,25 @@ class Application:
                     self.session.finish("failed", str(error))
                 self.next_tick = max(self.next_tick + ticks*period, now)
                 self.draw_pending = True
-            if self.draw_pending and now-self.last_draw >= .10:
+            # Render the final state in the same event that ends the run.
+            if self.draw_pending and (self.session.status not in ("running", "braking") or now-self.last_draw >= .10):
                 self.draw()
                 self.last_draw = now
-        self.root.after(5, self.tick)
+        self.tick_job = self.root.after(5, self.tick)
 
     def close(self):
+        if self.closed:
+            return
         self.closed = True
+        self.root.after_cancel(self.tick_job)
+        if self.autostart_job is not None:
+            self.root.after_cancel(self.autostart_job)
         self.worker.shutdown(wait=True, cancel_futures=True)
         self.session.stop()
         self.scene_view.close()
+        self.images.clear()
+        self.map_image = None
+        self.editor = None
         self.root.destroy()
 
 
@@ -519,5 +577,5 @@ def run(session, *, autostart=False, load_map, initial_map, initial_config):
     application = Application(root, session, load_map=load_map,
                               initial_map=initial_map, initial_config=initial_config)
     if autostart:
-        root.after(250, application.start)
+        application.autostart_job = root.after(250, application.start)
     root.mainloop()

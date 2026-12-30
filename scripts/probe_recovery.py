@@ -7,8 +7,8 @@ import numpy as np
 
 from go2_gs_image_nav.configuration import DEFAULT_CONFIG, intrinsics, load_config, rig
 from go2_gs_image_nav.control import make_controller
-from go2_gs_image_nav.geometry import wrap
-from go2_gs_image_nav.gsnav.live_sim import motion_command
+from go2_gs_image_nav.geometry import inverse, wrap
+from go2_gs_image_nav.gsnav.live_sim import motion_command, navigation_config
 from go2_gs_image_nav.gsnav.motion import MotionSupervisor
 from go2_gs_image_nav.gsnav.quadruped import Go2Plant
 from go2_gs_image_nav.gsnav.sim_sensors import FieldSensors
@@ -46,15 +46,15 @@ def trial(case, active, seed):
     goal = np.array([5., 0.])
     nav = SimpleNamespace(frame=frame, guide=SimpleNamespace(),
                           goal=SimpleNamespace(navigation_position_xy=goal),
-                          tracker=SimpleNamespace(x=np.zeros(3), P=np.eye(3)*.005),
+                          tracker=SimpleNamespace(x=None, P=np.eye(3)*.005),
                           map=NavigationMap(floor, empty, [-2., -3.], grid))
 
     def replan():
         nav.guide.route = np.linspace(nav.tracker.x[:2], goal, 101)
 
     nav.plan = replan
-    replan()
-    motion = MotionSupervisor(nav, config)
+    origin = None
+    motion = MotionSupervisor(nav, navigation_config(config))
     controller = make_controller(config['robot'])
     cmd = np.zeros(2)
     events = []
@@ -71,7 +71,13 @@ def trial(case, active, seed):
                                    depth_m=depth, alpha=np.ones_like(depth))
             _, frame.depth_m, frame.valid, odom = sensors.observe(view, plant.transform, plant.xyyaw, .2)
             frame.T_odometry_base = odom
-            nav.tracker.x = np.r_[odom[:2, 3], np.arctan2(odom[1, 0], odom[0, 0])]
+            # This isolated test commands a relative five-metre walk.
+            if origin is None:
+                origin = inverse(odom)
+            relative = origin @ odom
+            nav.tracker.x = np.r_[relative[:2, 3], np.arctan2(relative[1, 0], relative[0, 0])]
+            if i == 0:
+                replan()
             delta = goal - nav.tracker.x[:2]
             angle = wrap(np.arctan2(delta[1], delta[0]) - nav.tracker.x[2])
             ref = np.array([.35 if abs(angle) < .45 else 0., np.clip(1.5 * angle, -.8, .8)])

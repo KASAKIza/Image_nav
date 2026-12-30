@@ -1,5 +1,6 @@
 """Read-only snapshots from the GUI thread, between simulation steps."""
 from collections import deque
+from dataclasses import asdict
 from datetime import datetime
 import json
 from pathlib import Path
@@ -97,8 +98,11 @@ class FaultRecorder:
         if nav.subgoal_rgb is not None:
             info.update(subgoal_xy=nav.guide.target, subgoal_yaw=nav.guide.heading)
         if getattr(s, "layout", None) is not None:
-            info.update(layout=s.layout.to_dict(), boxes_xy=s.scene.boxes, layout_changes=s.layout_changes,
-                        plan=nav.proposal.metrics(nav.selected), replans=nav.replans)
+            info.update(**asdict(s.options), goal_source=s.goal_source,
+                        layout=s.layout.to_dict(), boxes_xy=s.scene.boxes, layout_changes=s.layout_changes,
+                        plan=nav.proposal.metrics(nav.selected),
+                        replans=nav.replans+nav.recovery_replans+len(s.layout_changes),
+                        safety_replans=nav.replans, recovery_replans=nav.recovery_replans)
         metadata = json.dumps(info, default=json_value, ensure_ascii=False, allow_nan=False)
         folder = root / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         folder.mkdir(parents=True)

@@ -7,7 +7,8 @@ from unittest.mock import patch
 
 import numpy as np
 
-from go2_gs_image_nav.configuration import load_config
+from go2_gs_image_nav.configuration import load_config, rig
+from go2_gs_image_nav.geometry import pose
 from go2_gs_image_nav.gsnav.layout import Layout
 from go2_gs_image_nav.gsnav.live_sim import Session
 from go2_gs_image_nav.navigation_map import NavigationMap
@@ -30,7 +31,10 @@ class ObstacleChangeTests(unittest.TestCase):
         root = Path(config["prepared"])
         source = SimpleNamespace(config=config, root=root, manifest={}, renderer=SimpleNamespace(render=render),
                                  base_map=NavigationMap.load(root / "navigation.npz"))
-        with patch("go2_gs_image_nav.navigator.VisualDatabase"):
+        visual = SimpleNamespace(T_navigation_camera=pose(*layout("clear").start) @ rig(config))
+        with patch("go2_gs_image_nav.navigator.VisualDatabase"), patch(
+                "go2_gs_image_nav.gsnav.live_sim.with_atlas") as attach:
+            attach.return_value.localize_frame.return_value = visual
             s = self.session = Session(config, 0, layout=layout("clear"), reuse=source)
         s.visual_interval = 10_000
         s.begin()
@@ -44,13 +48,12 @@ class ObstacleChangeTests(unittest.TestCase):
         camera = np.eye(4)
         camera[:2, 3] = (-4.8, -2.85)
         database = SimpleNamespace(localize=lambda rgb, K: SimpleNamespace(T_navigation_camera=camera))
-        with patch("go2_gs_image_nav.gsnav.navigator.with_atlas", return_value=database) as attach:
-            self.assertEqual(s.match_layout_goal(s.goal_rgb, s.goal_K), (-4.8, -2.85))
+        with patch.object(s.navigator, "database", database):
+            self.assertEqual(s.resolve_photo(s.goal_rgb, s.goal_K).xy, (-4.8, -2.85))
             for bad in ((np.nan, 0.), (100., 100.)):
                 camera[:2, 3] = bad
                 with self.assertRaises(ValueError):
-                    s.match_layout_goal(s.goal_rgb, s.goal_K)
-            attach.assert_called_once()
+                    s.resolve_photo(s.goal_rgb, s.goal_K)
         self.assertIs(s.navigator.tracker, tracker)
         self.assertIs(s.navigator.route, route)
         self.assertIs(s.navigator.goal, goal)
@@ -72,7 +75,7 @@ class ObstacleChangeTests(unittest.TestCase):
         self.assertEqual(s.summary()["replans"], 1)
         s.reset()
         self.assertEqual(s.layout_changes, [])
-        np.testing.assert_array_equal(s.navigator.proposal.routes[0].points[0], s.layout.start[:2])
+        np.testing.assert_allclose(s.navigator.proposal.routes[0].points[0], s.navigator.tracker.x[:2])
 
     def test_reject_pose_change_or_box_on_robot_without_losing_current_run(self):
         s = self.session
@@ -85,6 +88,21 @@ class ObstacleChangeTests(unittest.TestCase):
         self.assertEqual(s.layout_changes, [])
         self.assertEqual(s.status, "running")
 
+    def test_editor_and_live_update_reject_a_box_on_the_estimate(self):
+        s = self.session
+        edit = layout("box")
+        grid, _ = edit.apply(s.scene.base_map, s.navigator.safety)
+        x, y = edit.obstacles[0][:2]
+        self.assertGreater(np.linalg.norm(s.plant.xyyaw[:2] - [x, y]), 1.)
+        s.navigator.tracker.x[:2] = [x, y]
+        for check in (lambda: s.check_obstacle_update(edit, grid), lambda: s.change_obstacles(edit)):
+            with self.assertRaisesRegex(ValueError, "安全区"):
+                check()
+        self.assertEqual(s.layout, layout("clear"))
+        s.navigator.tracker.reset()
+        with self.assertRaisesRegex(ValueError, "视觉定位"):
+            s.check_obstacle_update(edit, grid)
+
     def test_wall_brakes_and_terminates_without_driving_along_stale_route(self):
         s = self.session
         s.change_obstacles(layout("wall"))
@@ -95,4 +113,7 @@ class ObstacleChangeTests(unittest.TestCase):
             s.tick()
         self.assertEqual(s.summary()["status"], "failed")
         self.assertFalse(s.plant.contact or s.plant.fallen)
+        self.assertEqual(len(s.tilt_deg), s.step_index)
+        self.assertGreater(s.summary()["rms_tilt_deg"], 0.)
+        self.assertLessEqual(s.summary()["rms_tilt_deg"], s.summary()["peak_tilt_deg"])
         self.assertLess(np.linalg.norm(s.plant.twist[:2]), .02)

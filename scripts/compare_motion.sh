@@ -34,12 +34,12 @@ for route in "$@"; do
         *) echo "Unknown route: $route" >&2; exit 2 ;;
     esac
     modes=(base motion)
+    planner=single
     if [[ "${MOTION_ABLATE:-0}" == 1 ]]; then modes=(original recovery base speed retry motion); fi
     if [[ "${MOTION_SWEEP:-0}" == 1 ]]; then modes=(cap05 cap10); fi
     if [[ "${MOTION_EARLY:-0}" == 1 ]]; then modes=(cap10 early); fi
     if [[ "${MOTION_LOCAL:-0}" == 1 ]]; then modes=(local_guard); fi
     if [[ "${MOTION_ISOLATE:-0}" == 1 ]]; then modes=(local_only guard_only); fi
-    if [[ "${MOTION_CALIBRATE:-0}" == 1 ]]; then modes=(calibrated); fi
     if [[ "${MOTION_PRECISE:-0}" == 1 ]]; then modes=(precise); fi
     if [[ "${MOTION_CENTER:-0}" == 1 ]]; then modes=(center); fi
     if [[ "${MOTION_DIRECT:-0}" == 1 ]]; then modes=(direct); fi
@@ -47,6 +47,11 @@ for route in "$@"; do
     if [[ "${MOTION_SUSTAIN:-0}" == 1 ]]; then modes=(sustain); fi
     if [[ "${MOTION_EFFICIENT:-0}" == 1 ]]; then modes=(efficient); fi
     if [[ "${MOTION_ESCAPE:-0}" == 1 ]]; then modes=(escape); fi
+    if [[ "${MOTION_GEOMETRIC:-0}" == 1 ]]; then
+        modes=(geometric)
+        planner=multi
+        if [[ $route == north || $route == short ]]; then limit=90; fi
+    fi
     for mode in "${modes[@]}"; do
         flags=(--robust-localization --forward-when-aligned)
         case "$mode" in
@@ -55,15 +60,18 @@ for route in "$@"; do
             guard_only) flags+=(--adaptive-speed --depth-guard --speed-cap 1.0 --stuck-recovery) ;;
             escape) flags=(--efficient-nav --active-recovery) ;;
             efficient) flags=(--efficient-nav) ;;
-            sustain) flags+=(--local-speed --depth-guard --calibrate-odometry --precision-approach --center-passages --sustain-cruise --speed-cap 1.0 --stuck-recovery) ;;
-            direct) flags+=(--local-speed --depth-guard --calibrate-odometry --precision-approach --center-passages --direct-finish --speed-cap 1.0 --stuck-recovery) ;;
-            center) flags+=(--local-speed --depth-guard --calibrate-odometry --precision-approach --center-passages --speed-cap 1.0 --stuck-recovery) ;;
-            precise) flags+=(--local-speed --depth-guard --calibrate-odometry --precision-approach --speed-cap 1.0 --stuck-recovery) ;;
-            calibrated) flags+=(--local-speed --depth-guard --calibrate-odometry --speed-cap 1.0 --stuck-recovery) ;;
+            sustain) flags+=(--local-speed --depth-guard --precision-approach --center-passages --sustain-cruise --speed-cap 1.0 --stuck-recovery) ;;
+            direct) flags+=(--local-speed --depth-guard --precision-approach --center-passages --direct-finish --speed-cap 1.0 --stuck-recovery) ;;
+            center) flags+=(--local-speed --depth-guard --precision-approach --center-passages --speed-cap 1.0 --stuck-recovery) ;;
+            precise) flags+=(--local-speed --depth-guard --precision-approach --speed-cap 1.0 --stuck-recovery) ;;
             local_guard) flags+=(--local-speed --depth-guard --speed-cap 1.0 --stuck-recovery) ;;
             early) flags+=(--adaptive-speed --speed-cap 1.0 --stuck-recovery) ;;
             cap10) flags+=(--adaptive-speed --speed-cap 1.0 --stuck-recovery --no-early-cruise) ;;
-            original) flags=() ;;
+            geometric)
+                flags=(--strategy geometric)
+                if [[ -n "${MOTION_CAP:-}" ]]; then flags+=(--local-speed --speed-cap "$MOTION_CAP"); fi
+                ;;
+            original) flags=(--strategy temporal) ;;
             recovery) flags=(--stuck-recovery) ;;
             speed) flags+=(--adaptive-speed --speed-cap 0.5) ;;
             retry) flags+=(--stuck-recovery) ;;
@@ -73,7 +81,7 @@ for route in "$@"; do
         if [[ -e "$trace" ]]; then echo "Already exists: $trace" >&2; exit 2; fi
         echo "$route $mode seed=$seed"
         if ! bash scripts/run_go2_sim.sh --headless --seed "$seed" "${config[@]}" \
-            --initial-pose "${start[@]}" --goal-xy "${goal[@]}" --max-seconds "$limit" \
+            --planner "$planner" --initial-pose "${start[@]}" --goal-xy "${goal[@]}" --max-seconds "$limit" \
             "${flags[@]}" --diagnostics "$trace"; then
             tail -1 "$trace" | grep -q '"event": "result"' || exit 1
         fi

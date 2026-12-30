@@ -113,7 +113,7 @@ class Recorder:
         if self.plan is not s.navigator.proposal:
             self._backdrop(s)
         canvas = self.template.copy()
-        canvas.paste(Image.fromarray(self.scene.render()), (32, 99))
+        canvas.paste(Image.fromarray(self.scene.follow()), (32, 99))
         draw = ImageDraw.Draw(canvas)
         _label(draw, (1272, 38), f"{s.step_index * s.control_period:5.1f} s", 26, "white", True)
         if len(s.trace) > 1:

@@ -33,7 +33,9 @@ def prepare_course_map(name):
     config = load_config(DEFAULT_CONFIG)
     config["map"].update(ply=str(ply), source_up="z", floor_source="auto")
     config["prepared"] = str(cache / key)
-    config_path.write_text(json.dumps(config, indent=2) + "\n")
+    contents = json.dumps(config, indent=2) + "\n"
+    if not config_path.exists() or config_path.read_text(encoding="utf-8") != contents:
+        config_path.write_text(contents, encoding="utf-8")
     from .atlas import main as prepare
     prepare(["--config", str(config_path),
              "--spacing", str(config["database"]["spacing_m"]),

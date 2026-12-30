@@ -2,7 +2,7 @@
 
 No image filename, target pose or simulator state is used by localization.
 """
-from collections import OrderedDict
+from functools import lru_cache
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -20,6 +20,30 @@ class PoseEstimate:
     reprojection_median_px:float
     reference_view:int
     elapsed_ms:float
+    method:str = "RootSIFT_PnP"
+    position_sigma_m:float = .05
+    yaw_sigma_rad:float = .04
+
+
+def verified_pose(world, image, K, started, index=-1, *, pooled=False):
+    """Shared robust solve for sparse matches and rendered-view tracking."""
+    minimum = 5 if pooled else 12
+    if len(world) < minimum:
+        return None
+    K = np.asarray(K, float)
+    ok, r, t, inliers = cv2.solvePnPRansac(world, image, K, None, iterationsCount=3000 if pooled else 300,
+        reprojectionError=3.5, confidence=.999, flags=cv2.SOLVEPNP_AP3P if pooled else cv2.SOLVEPNP_EPNP)
+    if not ok or inliers is None or len(inliers) < minimum:
+        return None
+    obj, uv = world[inliers[:, 0]], image[inliers[:, 0]]
+    r, t = cv2.solvePnPRefineLM(obj, uv, K, None, r, t)
+    projected, _ = cv2.projectPoints(obj, r, t, K, None)
+    error = float(np.median(np.linalg.norm(projected[:, 0] - uv, axis=1)))
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = cv2.Rodrigues(r)[0], t[:, 0]
+    if not error <= 2.5 or np.mean(transform(T, obj)[:, 2] > .05) < .95:
+        return None
+    return PoseEstimate(inverse(T), len(obj), len(world), error, index, (time.perf_counter()-started)*1000.)
 
 
 class Features:
@@ -35,17 +59,35 @@ class Features:
         return points,descriptors.astype(np.float32)
 
 
+@lru_cache(maxsize=1)
+def _map_reader(root, revision, capacity):
+    """Reuse static features across edits of one scan, never a previous camera pose."""
+    @lru_cache(maxsize=capacity)
+    def view(index):
+        with np.load(root / f"view_{index:05d}.npz", allow_pickle=False) as data:
+            features = {key: data[key] for key in data.files}
+        for array in features.values():
+            array.setflags(write=False)
+        return features
+    return view
+
+
 class VisualDatabase:
     def __init__(self,root):
         self.root=Path(root)
-        self.manifest=json.loads((self.root/'views.json').read_text())
+        manifest = self.root / "views.json"
+        self.manifest = json.loads(manifest.read_text())
         poses=np.asarray([v['T_navigation_camera'] for v in self.manifest['views']])
         self.centers=poses[:,:3,3]
         self.forward=poses[:,:3,2]
         self.features=Features()
         with np.load(self.root/'retrieval.npz',allow_pickle=False) as x:
             self.vocabulary=x['vocabulary'];self.vectors=x['vectors'];self.idf=x['idf']
-        self._cache=OrderedDict()
+        views = self.manifest["views"]
+        # Each landmark stores 128 descriptor, 2 pixel and 3 world coordinates.
+        size = sum(v.get("features", 900) for v in views) * 133 * 4
+        self.view = _map_reader(self.root.resolve(), manifest.stat().st_mtime_ns,
+                                len(views) if size <= 320 * 1024**2 else 128)
         self._vocabulary_matcher=cv2.BFMatcher(cv2.NORM_L2)
         self._vocabulary_matcher.add([self.vocabulary]);self._vocabulary_matcher.train()
 
@@ -55,18 +97,10 @@ class VisualDatabase:
         vector=np.sqrt(counts)*self.idf
         return vector/max(np.linalg.norm(vector),1e-8)
 
-    def view(self,index):
-        if index not in self._cache:
-            with np.load(self.root/f'view_{index:05d}.npz',allow_pickle=False) as x:
-                self._cache[index]={k:x[k].copy() for k in x.files}
-            if len(self._cache)>128:self._cache.popitem(last=False)
-        self._cache.move_to_end(index)
-        return self._cache[index]
-
     def localize_frame(self, frame, *, prior=None):
         return self.localize(frame.rgb, frame.K, prior=prior, candidates=20 if prior is not None else None)
 
-    def localize(self,rgb,K,*,prior=None,candidates=None):
+    def localize(self,rgb,K,*,prior=None,candidates=None,pool=False):
         started=time.perf_counter()
         # A query must not depend on how many previous queries happened to
         # consume OpenCV's RANSAC random state.
@@ -86,15 +120,23 @@ class VisualDatabase:
             else:
                 ranked=np.concatenate((ranked[nearby[ranked]],ranked[~nearby[ranked]]))
         best=None
+        pooled = {}
+        matcher = cv2.BFMatcher(cv2.NORM_L2)
         # A coarse appearance index ranks views; it is not evidence that a
         # textured query is unlocalizable. Verify the complete small map
         # database until a strong geometric match is found.
         for index in ranked if candidates is None else ranked[:candidates]:
             reference=self.view(int(index))
             if len(reference['descriptors'])<12:continue
-            matcher=cv2.BFMatcher(cv2.NORM_L2)
             pairs=matcher.knnMatch(descriptors,reference['descriptors'],k=2)
-            good=[a for pair in pairs if len(pair)==2 for a,b in [pair] if a.distance<.75*b.distance]
+            if pool:
+                # Collect one best 3D landmark per query pixel across reference views.
+                for a, b in pairs:
+                    if a.distance < min(.35, .85*b.distance):
+                        uv = tuple(points[a.queryIdx])
+                        if uv not in pooled or a.distance < pooled[uv][0]:
+                            pooled[uv] = a.distance, reference['world_points'][a.trainIdx]
+            good = [a for a, b in pairs if a.distance < .75*b.distance]
             # One map feature cannot generate arbitrarily many PnP votes.
             unique={}
             for match in sorted(good,key=lambda m:m.distance):unique.setdefault(match.trainIdx,match)
@@ -102,22 +144,18 @@ class VisualDatabase:
             if len(good)<12:continue
             world=np.array([reference['world_points'][m.trainIdx] for m in good],np.float64)
             image=np.array([points[m.queryIdx] for m in good],np.float64)
-            ok,rvec,tvec,inliers=cv2.solvePnPRansac(world,image,np.asarray(K,np.float64),None,
-                iterationsCount=300,reprojectionError=3.5,confidence=.999,flags=cv2.SOLVEPNP_EPNP)
-            if not ok or inliers is None or len(inliers)<12:continue
-            ids=inliers[:,0]
-            rvec,tvec=cv2.solvePnPRefineLM(world[ids],image[ids],K,None,rvec,tvec)
-            projected,_=cv2.projectPoints(world[ids],rvec,tvec,K,None)
-            error=np.linalg.norm(projected[:,0]-image[ids],axis=1)
-            camera_from_world=np.eye(4);camera_from_world[:3,:3]=cv2.Rodrigues(rvec)[0]
-            camera_from_world[:3,3]=tvec[:,0]
-            T=inverse(camera_from_world)
-            positive=(transform(camera_from_world,world[ids])[:,2]>.05).mean()
-            if positive<.95 or np.median(error)>2.5:continue
-            estimate=PoseEstimate(T,len(ids),len(good),float(np.median(error)),int(index),
-                                  (time.perf_counter()-started)*1000.)
+            estimate=verified_pose(world, image, K, started, int(index))
+            if estimate is None:continue
             if best is None or estimate.inliers>best.inliers:best=estimate
             if estimate.inliers>=45 and estimate.reprojection_median_px<1.:break
+        if best is None and pooled:
+            world = np.array([point for _, point in pooled.values()], float)
+            image = np.array(list(pooled), float)
+            distances = np.array([d for d, _ in pooled.values()])
+            for keep in (distances < .35, distances < .21):
+                best = verified_pose(world[keep], image[keep], K, started, pooled=True)
+                if best is not None and best.inliers >= 8:
+                    break
         if best is None:raise ValueError('no geometrically verified image-to-Gaussian-map pose')
         return best
 
@@ -148,17 +186,7 @@ def build_database(root,renderer,poses,K,width,height,*,maximum_features=900):
     cv2.setRNGSeed(19)
     _,_,vocabulary=cv2.kmeans(sample.astype(np.float32),64,None,
         (cv2.TERM_CRITERIA_EPS+cv2.TERM_CRITERIA_MAX_ITER,40,.001),3,cv2.KMEANS_PP_CENTERS)
-    matcher=cv2.BFMatcher(cv2.NORM_L2);matcher.add([vocabulary]);matcher.train()
-    histograms=[]
-    for d in all_descriptors:
-        matches=matcher.match(d) if len(d) else []
-        histograms.append(np.bincount([m.trainIdx for m in matches],minlength=64))
-    histograms=np.asarray(histograms,np.float32)
-    idf=np.log((len(histograms)+1)/(1+(histograms>0).sum(0))).astype(np.float32)+1
-    vectors=np.sqrt(histograms)*idf
-    vectors/=np.maximum(np.linalg.norm(vectors,axis=1,keepdims=True),1e-8)
-    np.savez_compressed(root/'retrieval.npz',vocabulary=vocabulary,idf=idf,vectors=vectors,
-                        method=np.array('deterministic_exact_RootSIFT_BoW'))
+    _write_index(root, vocabulary, all_descriptors)
     (root/'views.json').write_text(json.dumps(dict(format='gs-image-nav-views-v1',
         width=width,height=height,K=K.tolist(),views=entries),indent=2))
     return dict(views=len(entries),total_features=sum(e['features'] for e in entries))
@@ -168,14 +196,22 @@ def reindex_database(root):
     """Update retrieval from cached features; no map render or target labels."""
     root=Path(root);views=json.loads((root/'views.json').read_text())['views']
     with np.load(root/'retrieval.npz',allow_pickle=False) as x:vocabulary=x['vocabulary'].copy()
+    def cached():
+        for i in range(len(views)):
+            with np.load(root/f'view_{i:05d}.npz', allow_pickle=False) as data:
+                yield data['descriptors']
+    _write_index(root, vocabulary, cached())
+
+
+def _write_index(root, vocabulary, all_descriptors):
     matcher=cv2.BFMatcher(cv2.NORM_L2);matcher.add([vocabulary]);matcher.train()
     histograms=[]
-    for i in range(len(views)):
-        with np.load(root/f'view_{i:05d}.npz',allow_pickle=False) as x:d=x['descriptors'].copy()
+    for d in all_descriptors:
         matches=matcher.match(d) if len(d) else []
         histograms.append(np.bincount([m.trainIdx for m in matches],minlength=len(vocabulary)))
-    h=np.asarray(histograms,np.float32)
-    idf=np.log((len(h)+1)/(1+(h>0).sum(0))).astype(np.float32)+1
-    vectors=np.sqrt(h)*idf;vectors/=np.maximum(np.linalg.norm(vectors,axis=1,keepdims=True),1e-8)
+    histograms=np.asarray(histograms,np.float32)
+    idf=np.log((len(histograms)+1)/(1+(histograms>0).sum(0))).astype(np.float32)+1
+    vectors=np.sqrt(histograms)*idf
+    vectors/=np.maximum(np.linalg.norm(vectors,axis=1,keepdims=True),1e-8)
     np.savez_compressed(root/'retrieval.npz',vocabulary=vocabulary,idf=idf,vectors=vectors,
                         method=np.array('deterministic_exact_RootSIFT_BoW'))

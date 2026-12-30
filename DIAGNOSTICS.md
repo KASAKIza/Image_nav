@@ -4,17 +4,17 @@
 
 ## 新版控制流程
 
-下方“实时算法与代码证据”描述原版。旧版的“没有恢复机制”和“未接入足迹检查”只适用于相应基线入口。新版仍保留原有子目标生成和时序策略，干预发生在定位融合与动作选择、执行阶段。可用 [README 的开关表](README.md#先跑一次) 分别验证。
+默认几何跟踪与可选时序视觉共用首帧定位。下表涉及速度和脱困的策略可在[导航策略](README.md#同一终点切换导航策略)中单独选择。早期时序实验保留在后文。
 
 | 观察到的问题 | 新增或调整的逻辑 | 关键代码 |
 | --- | --- | --- |
-| 西侧门前预测漂移，较准的视觉测量也被拒绝 | 位置过程噪声系数从 0.03 提至 0.15 m/√m，保留 11.345 创新门限。综合模式还用已接受的相机帧和同期里程计估算前向尺度，中位数抑制异常样本 | [预测与视觉传播](navigator.py) · [尺度估计](gsnav/odometry_scale.py) |
+| 位姿随运动漂移 | 直接用相邻里程计增量预测，以核验过的视觉观测修正。匹配点越多、重投影误差越小的跟踪结果权重越高。匹配失败时保留预测，首帧失败则停止 | [融合](navigator.py) · [图像定位](gsnav/atlas.py) |
 | 已朝向路线仍反复转身 | 对准后优先采用通过带安全边距足迹检查的前进动作。找不到合格动作时保留原策略 | [动作选择](gsnav/navigator.py) · [足迹检查](gsnav/safety.py) |
 | 宽直路慢，转弯或接近目标时难以收速 | 按局部路线、净空、制动距离分档调速。另处理窄道对准和终点转向。前向深度有障碍时减速、停车或检查能否原地转向 | [局部几何与限速](gsnav/local_motion.py) · [运动控制](gsnav/motion.py) |
 | 走廊地面触发停车 | 利用里程计姿态校平深度点。局部高度集中、左右两侧都有足够纵向跨度、且估计位置投到可通行网格时，才额外过滤低点。原有高度检查仍在，更新随深度保护生效 | [floor_returns](gsnav/local_motion.py) · [复测记录](EXPERIMENTS.md#地面误停复测) |
 | 持续受阻或发出前进指令却没有进展 | 基础恢复用里程计判断低进度。主动恢复在满足条件后停步、沿近期轨迹受限后退、检查左右绕行路线并重规划。最多尝试三次，身后没有实时深度观测 | [恢复状态机](gsnav/recovery.py) · [仿真入口](gsnav/live_sim.py) |
 
-主动恢复只比较局部临时绕行方案，尚未实现三条完整起终点轨迹的自动比较。在线恢复依据估计运动，下面基线分析用的 2 秒真值卡滞标记只做离线评价。
+主动恢复比较局部临时绕行方案。`--planner multi` 单独负责完整起终点路径的生成、检查和评分，见[规划、选择与执行](docs/layouts.md#规划选择与执行)。在线恢复依据估计运动，下面基线分析用的 2 秒真值卡滞标记只做离线评价。
 
 ## 用 F8 定位一次停车
 
@@ -28,23 +28,25 @@
 
 ## 实时算法与代码证据
 
-1. `Session.begin` 从目标照片定位相机位置，投影到可通行地板。第一帧视觉关联初始化 EKF，之后 `TemporalNavigator.plan` 建立用于显示的初始全局路线。外部规划器在通行栅格上运行带净空惩罚的 Dijkstra。实际控制用的路径随子目标刷新重算，由最新估计位置规划到投影目标。
-2. `VisualGuide.update` 沿路径前瞻 0.9 m。若起点到候选点的栅格直线和沿连线朝向放置的矩形足迹都无法通过，则尝试前瞻范围内最后一个栅格直线可达的路径点。子目标渲染朝向为估计机器人位置指向目标点的连线方向。每个新 RGB-D 帧有机会刷新，条件为首次生成、距上次生成点至少 0.25 m，或距子目标不超过 0.25 m。单独的转向角变化和连续低进度都不会触发刷新。机器人停住时，里程计或视觉更正引起的估计位置变化仍可能触发刷新。
-3. 当前 RGB-D 与渲染子目标图进入时序策略。候选速度按估计位姿相对子目标的预计进度重排，并对转向符号翻转施加惩罚。经过速度控制器的限幅和加速度约束，预训练步态控制器驱动 Go2 关节。实时链路未接入 `ActionShield`，即使配置中 `safety.enabled=true`。路径净空和子目标直线检查属于静态几何约束。障碍接触在 MuJoCo 内记录，跌倒会终止任务。此入口没有基于前进进度的卡滞检测、接触停步或恢复状态机。
-4. `FieldSensors.observe` 在 5 Hz 采集相邻物理机身位姿差，将局部前向增量乘 0.86，并注入平移和偏航噪声以及每米 1° 的偏航偏置，再从仿真机身姿态保留基座高度、横滚和俯仰。编码根据机身旋转速度施加图像模糊。EKF 使用这条模拟里程计预测平面位姿。定位使用 SIFT 几何匹配、PnP RANSAC 和重投影筛选。跟踪时优先检查先验附近、朝向相近的参考视图，默认最多 20 个候选。启动与目标关联可用 Gaussian atlas 渲染比对，跟踪默认关闭渲染精修。
-5. 视觉约每 1.133 s 查询一次，跟踪结果按配置延迟 0.15 s 后在控制刻度应用。EKF 先去除相机外参，再通过相对里程计把测量推进至最新里程计时刻。首次关联直接初始化。后续计算三维创新 `[dx,dy,wrap(dyaw)]` 和 NIS `eᵀ(P+R)⁻¹e`，超过 11.345 拒绝。稀疏 PnP 默认测量标准差为 0.05 m 和 0.04 rad，未按每帧内点数动态调整。拒绝后没有扩大搜索或重置跟踪的恢复分支。估计误差能同时影响视觉检索候选、路径起点、子目标和动作重排，因此需要逐帧区分测量错误与预测漂移。
+1. `Session.resolve_photo` 只把照片与内参交给图像定位。`Session.prepare_destination` 对机器狗首帧单独定位，失败就保留目标并拒绝执行。真实拍摄点仅进入显示与验收。
+2. `navigation_inputs` 只交付静态地图、相机标定、机器狗与导航配置。`PoseTracker.predict` 用两帧里程计的刚体相对变换推进平面估计。延迟视觉按拍照到当前的同一相对运动传播。
+3. `HybridDatabase.localize_frame` 启动时先匹配地图特征。遮挡时汇总多视图地标，候选必须经过新渲染图验证。跟踪时在预测视点渲染，用双向光流、实测深度和 PnP 检验位姿，质量差时回退到稀疏匹配。两种匹配都失败时，默认几何模式在预测视点附近做 RGB-D 渲染对齐。只有光度、相对深度残差和滤波创新量都过关，才用它校正位姿。贴墙时纹理可能消失，仍可借助相机测得的深度。
+4. `LayoutNavigator` 负责几何前视、转向、机身扫掠检查和重规划。`TemporalNavigator` 提供可选的时序控制。两者都按估计位姿执行，停止后由 `Session.summary` 独立检查实际末距。
+5. 读日志时，`capture` 是采样，`visual` 记录视觉校正或拒绝，`plan` 保存用于执行的路径，`layout_change` 记录改箱，`tick` 给出实际指令及两条轨迹，`result` 保存整次验收。分析失败先检查首帧匹配、规划拒绝和最终制动，区分无路、定位失败和超距。
 
 ## 复现与数据定义
+
+下列时序诊断记录来自历史版本。重跑时显式选择控制器，历史数字不用于本次验收。
 
 在项目根目录通过已有 WSL CUDA 环境运行。每次使用新 JSONL 路径以保留原始记录。
 
 ```bash
 mkdir -p runs/phase1
 bash scripts/python.sh -m go2_gs_image_nav.gsnav.cli check
-bash scripts/run_go2_sim.sh --headless --case 0 --max-seconds 60 --diagnostics runs/phase1/case0.jsonl
-bash scripts/run_go2_sim.sh --headless --case 1 --max-seconds 60 --diagnostics runs/phase1/case1.jsonl
+bash scripts/run_go2_sim.sh --strategy temporal --planner single --headless --case 0 --max-seconds 60 --diagnostics runs/phase1/case0.jsonl
+bash scripts/run_go2_sim.sh --strategy temporal --planner single --headless --case 1 --max-seconds 60 --diagnostics runs/phase1/case1.jsonl
 
-start=(--headless --case 0 --seed 9101 --initial-pose -2.03043 0.36527 0.07290)
+start=(--strategy temporal --planner single --headless --case 0 --seed 9101 --initial-pose -2.03043 0.36527 0.07290)
 bash scripts/run_go2_sim.sh "${start[@]}" --goal-xy -0.3 0.1 --max-seconds 75 --diagnostics runs/phase1/short.jsonl
 bash scripts/run_go2_sim.sh "${start[@]}" --goal-xy -7.25 3.8 --max-seconds 75 --diagnostics runs/phase1/north.jsonl
 bash scripts/run_go2_sim.sh "${start[@]}" --goal-xy -10 -3 --max-seconds 90 --diagnostics runs/phase1/west.jsonl
@@ -55,7 +57,7 @@ for trace in runs/phase1/*.jsonl; do
 done
 ```
 
-`--goal-xy` 与 GUI 点击同样校验自由网格、吸附到网格中心并渲染带扰动的目标图。目标评估沿用基线的真实目标相机 XY 与机器人基座 XY 的距离，阈值 0.22 m。日志的相机与基座字段需按其坐标含义比较。
+这些历史实验的 `--goal-xy` 仍校验自由网格、吸附到网格中心并渲染带扰动的目标图。目标评估沿用基线的真实目标相机 XY 与机器人基座 XY 的距离，阈值 0.22 m。当前 GUI 点击与 `--target-xy` 直接设置机身目标 XY，`--goal` 匹配外部照片后也得到机身目标 XY，两者均以该坐标评估。可在 [导航选项](README.md#同一终点切换导航策略) 中选择控制策略和规划方式。首帧必须由视觉定位。
 
 `capture` 保存采集时刻的真实位姿、预测及里程计，`visual` 关联帧 ID、采集时间和应用时间，保存原始世界系视觉基座位姿、延迟传播测量、创新协方差、NIS、匹配质量及决策。匹配失败没有测量。每个 `subgoal` 记录刷新原因、实际重算路径和渲染朝向。`tick` 保存刚执行的指令、更新后的真值和机身速度，以及在内部物理子步中接触过的障碍。接触组以控制刻度计时，不能解释为连续接触力。卡滞标记只用于分析，定义为过去 2 s 的前向指令积分至少 0.30 m 且实际平移位移低于 0.10 m。它可能标记原地打转或绕回，需结合轨迹和接触判读。
 
@@ -175,12 +177,12 @@ bash scripts/run_go2_sim.sh --start --seed 9101 \
 
 ### 原走廊的两张过门目标
 
-| 用例 ID | 目标图 | 默认起点规划距离 | 测试目的 |
+| 用例 ID | 目标图 | 早期版本规划距离 | 测试目的 |
 | --- | --- | ---: | --- |
 | `long_lower_hall` | `assets/examples/long_lower_hall/goal.png` | 15.6 m | 过门后进入下侧长走廊 |
 | `long_far_end` | `assets/examples/long_far_end/goal.png` | 22.7 m | 过门后持续走到走廊远端 |
 
-同目录的 `goal.camera.json` 提供相机内参。两张图均已验证加载、目标定位和路线初始化，完整导航配对实验待验证。在桌面界面用「打开目标图」选择其中一张，再点「开始」。
+同目录的 `goal.camera.json` 提供相机内参。两张图都已完成从首帧定位到停车的仿真。表中长度属于早期版本，当前结果见[照片实测](EXPERIMENTS.md#course-photos)。在桌面界面点「选目标照片」，选择同场景照片后开始。
 
 ```bash
 bash scripts/run_go2_sim.sh --robust-localization --forward-when-aligned
@@ -188,7 +190,7 @@ bash scripts/run_go2_sim.sh --robust-localization --forward-when-aligned
 
 ### 三张新增地图的六张远程目标
 
-切换地图后再打开同一行中的照片。每张图配套同名 `.camera.json`，已检查文件和内参尺寸。尚未逐张完成基线与改进版配对，不能把坐标生成的批量任务结果归到这些照片上。
+切换地图后再打开同一行中的照片。每张图配套同名 `.camera.json`，已检查文件和内参尺寸。六张照片均已在默认视觉起步与几何跟踪配置下完成 MuJoCo 仿真。`goal.body_goal_xy` 是图像定位得到的机身目标，外部照片缺少独立真值。对照结果和失败诊断见[外部照片实测](EXPERIMENTS.md#course-photos)。
 
 | 地图 | 目标图目录 | 两个用例 | 检查重点 |
 | --- | --- | --- | --- |
