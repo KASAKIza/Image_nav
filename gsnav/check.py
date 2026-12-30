@@ -17,13 +17,39 @@ from .model import TemporalPolicy
 from .atlas import GaussianAtlas
 
 
+def scene_metrics(scene):
+    """Record the metric frame, map inflation and an actual RGB-D render probe."""
+    grid = scene.map
+    cells = scene.cells
+    centre = grid.world(cells[numpy.argmax(grid.clearance[tuple(cells.T)])])
+    samples = []
+    for yaw in (0., numpy.pi/2, numpy.pi, -numpy.pi/2):
+        view = scene.render([*centre, yaw])
+        valid = numpy.isfinite(view.depth_m) & (view.depth_m > 0.) & (view.alpha > .5)
+        samples.append(dict(yaw_rad=yaw, covered_fraction=float(valid.mean()),
+                            rgb_std=float(view.rgb.std())))
+    if not any(s["covered_fraction"] > 0. and s["rgb_std"] > 0. for s in samples):
+        raise ValueError("the prepared map produced no usable RGB-D view at the probe position")
+    return dict(name=scene.root.name, source_gaussians=scene.manifest["source_gaussians"],
+                frame=scene.manifest["map_frame"], grid_origin_m=grid.origin.tolist(),
+                grid_cells=list(grid.free.shape), resolution_m=grid.config.resolution_m,
+                free_cells=int(grid.free.sum()), occupied_cells=int(grid.obstacles.sum()),
+                robot_radius_m=grid.config.robot_radius_m, grid_margin_m=grid.config.margin_m,
+                body_half_size_m=scene.config["gsnav"]["safety"]["body_half_size_m"],
+                body_margin_m=scene.config["gsnav"]["safety"]["margin_m"],
+                arrival_radius_m=scene.config["local_policy"]["stopping_radius_m"],
+                T_base_camera=scene.mount.tolist(), K=scene.K.tolist(),
+                probe_xy_m=centre.tolist(), rendered_views=samples)
+
+
 def main(argv=None):
     root=Path(__file__).resolve().parents[1]
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--config',type=Path,default=root/'config/baseline.json')
     p.add_argument('--output',type=Path)
     args=p.parse_args(argv);config=load_config(args.config)
-    scene=Scene(config);scene.render([*scene.map.world(scene.cells[0]),0.])
+    scene=Scene(config)
+    metrics=scene_metrics(scene)
     GaussianAtlas(scene.root,scene.renderer,scene.mount,config)
     checkpoint=Path(config['local_policy']['checkpoint'])
     policy=TemporalPolicy(checkpoint,robot=config['robot'],camera=config['camera'],inference=config['gsnav'].get('inference'))
@@ -44,7 +70,7 @@ def main(argv=None):
         scipy=scipy.__version__,opencv=cv2.__version__,mujoco=mujoco.__version__,gsplat=gsplat.__version__,
         cuda_home=os.environ.get('CUDA_HOME'),gpu=torch.cuda.get_device_name(),
         source_sha256=scene.manifest['source_sha256'],checkpoint_sha256=policy.sha256,checkpoint_step=policy.training_step,
-        model_spec=policy.model.spec,inference=policy.inference,go2_simulator=embodiment)
+        model_spec=policy.model.spec,inference=policy.inference,go2_simulator=embodiment,scene=metrics)
     if args.output:args.output.parent.mkdir(parents=True,exist_ok=True);args.output.write_text(json.dumps(report,indent=2))
     print(json.dumps(report,indent=2))
 

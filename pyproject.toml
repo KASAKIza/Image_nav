@@ -17,4 +17,4 @@ packages = ["go2_gs_image_nav", "go2_gs_image_nav.gsnav"]
 package-dir = {"go2_gs_image_nav" = "."}
 
 [tool.setuptools.package-data]
-go2_gs_image_nav = ["config/*.json", "scripts/*.sh", "scripts/*.py"]
+go2_gs_image_nav = ["config/*.json", "config/layouts/*.json", "scripts/*.sh", "scripts/*.py"]

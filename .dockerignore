@@ -1,0 +1,7 @@
+**
+!requirements-repro.txt
+!scripts/
+!scripts/install_cuda.py
+!docker/
+!docker/display.sh
+!docker/novnc-index.html

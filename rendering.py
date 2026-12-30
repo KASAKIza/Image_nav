@@ -51,8 +51,19 @@ class HeightSlice:
         return self.source.activated(self.indices)
 
 
+def _raster_rgb(image, alpha, *, cutaway):
+    """Keep sensor RGB unchanged. Resolve the display cutaway before quantisation."""
+    color = image[0, ..., :3]
+    if cutaway:
+        # gsplat RGB is premultiplied over black. The scan is thinner viewed
+        # from above. Limit the gain for near-empty rays and leave voids black.
+        color = color / alpha[0].clamp_min(.08)
+    return (color.clamp(0, 1)*255).byte().cpu().numpy()
+
+
 class GaussianRenderer:
     def __init__(self,gaussians,frame,*,device='cuda'):
+        self.cutaway = isinstance(gaussians, HeightSlice)
         if device!='cuda' or not torch.cuda.is_available():
             raise RuntimeError('this renderer requires CUDA gsplat; no point-cloud rendering fallback')
         torch.set_num_threads(1)
@@ -71,7 +82,7 @@ class GaussianRenderer:
                 view,Ks,width,height,sh_degree=self.degree,packed=True,
                 render_mode='RGB+ED',near_plane=.04/self.frame.scale_m,
                 far_plane=60./self.frame.scale_m,radius_clip=.3)
-            rgb=(image[0,...,:3].clamp(0,1)*255).byte().cpu().numpy()
+            rgb=_raster_rgb(image,alpha,cutaway=self.cutaway)
             depth=image[0,...,3].cpu().numpy()*self.frame.scale_m
             mask=alpha[0,...,0].cpu().numpy()
         return RenderedView(rgb,depth,mask,np.asarray(K).copy(),np.asarray(T_navigation_camera).copy())

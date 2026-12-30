@@ -4,7 +4,7 @@ import importlib
 import sys
 
 MODULES=dict(check='check',collect='collect',train='pipeline',
-             configure='configure',prepare='atlas')
+             configure='configure',prepare='atlas',layouts='evaluate_layouts')
 
 
 def main(argv=None):
